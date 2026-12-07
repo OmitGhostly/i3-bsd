@@ -23,6 +23,8 @@ cd i3-bsd
 
 Afterwards, log out and pick **i3** at the login screen (GhostBSD: the session menu), or type `startx` on a console. OpenBSD's xenodm and NetBSD's xdm start it through `~/.xsession`, which the installer writes (a file you already have is left alone).
 
+On FreeBSD and GhostBSD with AMD graphics, the installer adds the X server's AMD driver (`xf86-video-amdgpu`, or `xf86-video-ati` for older Radeon chips), which FreeBSD's `xorg` package leaves out. Without it, X falls back to a generic driver that can lock up newer AMD chips as soon as i3 starts. It is added when the kernel's AMD driver from drm-kmod is loaded, and the uninstaller leaves it installed. OpenBSD and NetBSD come with their X drivers.
+
 Volume, brightness and battery use the system's own tools (`mixer`, `sndioctl`, `mixerctl`; `backlight`, `xbacklight`, `wsconsctl`; `acpi`, `apm`, `envstat`). NetBSD has no polybar package, so it uses i3's own bar. The Settings window shows your network adapters and addresses and sets the proxy; joining Wi-Fi, VPNs, sound and Bluetooth point to the system's own tools (FreeBSD and GhostBSD: NetworkMgr in the tray). Touchpad swipes need Touchégg, which only runs on Linux.
 
 Power modes (Settings > Power) use powerd on FreeBSD and GhostBSD and `hw.perfpolicy` on OpenBSD; changing them needs a doas or sudo rule that lets you run `sysrc` and `service` (FreeBSD) or `sysctl` (OpenBSD) without a password. NetBSD has no such setting.

@@ -193,6 +193,28 @@ packages_for() {
                    gtk3+ libnotify qalculate noto-emoji-ttf sound-theme-freedesktop adwaita-icon-theme xfce4-thunar dbus
                    xbacklight copyq nerd-fonts-FantasqueSansMono bash" ;;
   esac
+  xorg_gpu_driver
+}
+
+# The X server's own driver for an AMD graphics chip (amdgpu, or radeon for older ones). FreeBSD's "xorg" package
+# leaves both out (its only video drivers are scfb and vesa), so X uses the generic "modesetting" driver, whose GPU
+# acceleration (glamor) can lock up newer AMD chips: the whole computer freezes as soon as i3 starts (seen on a Steam
+# Machine, Navi 33). OpenBSD and NetBSD ship their X drivers with the system. Intel, NVIDIA, virtual machines and a
+# computer without drm-kmod loaded (X then uses scfb / vesa): nothing to add.
+gpu_kernel_drivers() {   # the kernel's graphics drivers in use: drm-kmod names each one in hw.dri.N.name ("amdgpu 0x...")
+  local s
+  s="$(command -v sysctl 2>/dev/null || echo /sbin/sysctl)"
+  "$s" hw.dri 2>/dev/null | sed -n 's/^hw\.dri\.[0-9][0-9]*\.name: *\([A-Za-z0-9_]*\).*/\1/p' | sort -u
+}
+xorg_gpu_driver() {
+  local k
+  [ "$FAMILY" = freebsd ] || return 0
+  for k in $(gpu_kernel_drivers); do
+    case "$k" in
+      amdgpu)           echo xf86-video-amdgpu ;;
+      radeon|radeonkms) echo xf86-video-ati ;;
+    esac
+  done
 }
 
 # the Python GTK bindings for the settings window: for the python3 that is installed (FreeBSD: py311-pygobject for
@@ -699,8 +721,16 @@ install_packages() {
     [ -n "$pick" ] && [ "$pick" != - ] && extras+=("$pick")
   done
 
-  local new=() p
-  for p in "${have[@]}" "${extras[@]}"; do pkg_installed "$p" || new+=("$p"); done   # (not installed yet: ours if it gets installed)
+  local new=() p gpu
+  gpu=" $(xorg_gpu_driver | tr '\n' ' ') "
+  for p in "${have[@]}" "${extras[@]}"; do
+    pkg_installed "$p" && continue
+    case "$gpu" in
+      # the graphics driver is not recorded as ours: the uninstaller leaves it, other X sessions may need it too
+      *" $p "*) say "AMD graphics: adding the X server's AMD driver ($p) - without it i3 can freeze the computer" ;;
+      *) new+=("$p") ;;                            # (not installed yet: ours if it gets installed)
+    esac
+  done
   say "installing $(( ${#have[@]} + ${#extras[@]} )) packages"
   if ! pkg_install "${have[@]}" "${extras[@]}"; then
     warn "bulk install failed - retrying one package at a time so a single problem cannot block the rest"
@@ -1066,6 +1096,9 @@ if [ "$dry" -eq 0 ]; then
     if i3 -C -c "$cfg/i3/config" >/dev/null 2>&1; then say "i3 config validated OK"
     else warn "i3 rejected the config - see:  i3 -C -c ~/.config/i3/config"; fi
   fi
+  for p in $(xorg_gpu_driver); do
+    pkg_installed "$p" || warn "the X server's AMD graphics driver is missing - without it i3 can freeze the computer at login. Install it first:  sudo pkg install $p"
+  done
 fi
 
 # ---- summary -------------------------------------------------------------------------
