@@ -1626,12 +1626,20 @@ def apply_tiling(settings):
 
 # ------------------------------------------------------------------ touchpad gestures (Touchégg)
 # Three fingers left / right go to the next / previous workspace. Touchégg reads the touchpad in a system service
-# (touchegg.service); its client in your session runs the commands from ~/.config/touchegg/touchegg.conf.
+# (FreeBSD / GhostBSD: /usr/local/etc/rc.d/touchegg, which the installer adds); its client in your session runs the
+# commands from ~/.config/touchegg/touchegg.conf. OpenBSD and NetBSD have no Touchégg (it needs libinput).
 GESTURES_DEFAULT = {"enabled": True, "natural": True}     # natural: swipe left = next workspace, like a Mac
 TOUCHEGG_CONF = os.path.join(_CFG_HOME, "touchegg", "touchegg.conf")
 GESTURES_SCRIPT = os.path.join(CONFIG_DIR, "scripts", "Gestures.sh")
 WORKSPACE_SCRIPT = os.path.join(CONFIG_DIR, "scripts", "Workspace.py")
-TOUCHEGG_HINT = "Swipe gestures use Touchégg, which only runs on Linux."
+TOUCHEGG_HINTS = {
+    "missing": "Swipe gestures need Touchégg. Run the installer again (./install.sh): it installs Touchégg and the "
+               "service that reads the touchpad.",
+    "stopped": "Touchégg's service is not running, so the swipes do nothing. Start it:  sudo service touchegg start   "
+               "(if that says it does not exist, run the installer again).",
+    "unsupported": "Swipe gestures need Touchégg and libinput, which %s does not have." % (
+        "OpenBSD" if SYSTEM == "openbsd" else "NetBSD" if SYSTEM == "netbsd" else "this system"),
+}
 
 
 def gesture_choice(settings):
@@ -1672,9 +1680,14 @@ def touchegg_conf(settings):
 
 
 def touchegg_state():
-    """'missing' (not installed), 'stopped' (its service is not running) or 'ok'."""
+    """'unsupported' (OpenBSD, NetBSD), 'missing' (not installed), 'stopped' (its daemon is not running) or 'ok'."""
+    if SYSTEM in ("openbsd", "netbsd"):
+        return "unsupported"
     if not shutil.which("touchegg"):
         return "missing"
+    # the daemon runs as root (the service); each desktop session has its own client, running as that user
+    if not query(["pgrep", "-U", "0", "-x", "touchegg"]).strip():
+        return "stopped"
     return "ok"
 
 
@@ -3059,6 +3072,450 @@ def nm_forget(ssid):
     return (True, "") if DRY or ok else (False, nm_last(out, "could not forget the network"))
 
 
+# ------------------------------------------------------------------ wi-fi on OpenBSD: ifconfig and its join list
+# OpenBSD has no NetworkManager: Wi-Fi is ifconfig. The adapter looks for networks by itself and any user may list
+# what it found ('ifconfig IF scan' only prints that list), but joining, forgetting and switching it on or off take
+# root: doas - without a password where a doas.conf rule says nopass, else with the person's own password, typed in
+# this window and kept in its memory only while it is open. Networks are saved the OpenBSD way, as 'join' lines in
+# /etc/hostname.IF, so they are joined again after a restart (hostname.if(5), netstart(8)).
+WIFI_BACKEND = "nm" if shutil.which("nmcli") else ("ifconfig" if SYSTEM == "openbsd" else "")
+OBSD_ETC = (os.environ.get("I3DOTS_TEST_ROOT") or "") + "/etc"
+ROOT = {"password": None}            # the password for doas typed in this window (memory only, this run)
+DOAS_DENIED = ("Your user may not use doas for this. As root (su -), allow the wheel group:  echo 'permit persist "
+               ":wheel' >> /etc/doas.conf  - and check that you are in the wheel group (the 'id' command shows it).")
+OBSD_FAIL = {"!wpakey": "the password is wrong", "!wpaproto": "the network's WPA kind is not supported",
+             "!privacy": "the network's security does not match", "!basicrate": "the network's speeds do not match",
+             "!chan": "its channel is not allowed here", "!csa": "the network is changing channel"}
+
+
+def _root_verdict(tool, out):
+    """What a failed doas / sudo run means: 'password' (one is needed, or it was wrong), 'denied', or 'failed' (it
+    ran, and the command itself failed)."""
+    if tool == "doas":
+        if re.search(r"^doas: Authentication (required|failed)", out, re.M):
+            return "password"
+        if re.search(r"^doas: (Operation not permitted|a tty is required)", out, re.M):
+            return "denied"
+    else:
+        if re.search(r"^sudo: (a password is required|\d+ incorrect password)|^Sorry, try again", out, re.M):
+            return "password"
+        if re.search(r"is not in the sudoers file|is not allowed to (run|execute)", out):
+            return "denied"
+    return "failed"
+
+
+def _doas_tty(argv, password, timeout):
+    """doas with a password. doas reads it from a terminal only, so it runs in a pseudo-terminal whose prompt
+    ('doas (you@host) password:') is answered here. Returns (exit code, output)."""
+    import pty
+    import select
+    import signal
+    import warnings
+    with warnings.catch_warnings():          # (forking a program with threads: the child only execs doas)
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            pid, fd = pty.fork()
+        except OSError as e:
+            return 1, str(e)
+    if pid == 0:
+        try:
+            os.execvp("doas", ["doas"] + list(argv))
+        except OSError:
+            pass
+        os._exit(127)
+    buf, sent, end = b"", False, time.monotonic() + timeout
+    try:
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                os.kill(pid, signal.SIGKILL)
+                buf += b"\ntimed out"
+                break
+            ready, _, _ = select.select([fd], [], [], min(left, 1.0))
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:                  # (the other side closed: doas has finished)
+                break
+            if not chunk:
+                break
+            buf += chunk
+            if not sent and (re.search(rb"(?i)password\s*:\s*$", buf) or
+                             (buf.startswith(b"\r") and buf.rstrip().endswith(b":"))):
+                os.write(fd, password.encode() + b"\n")
+                sent, buf = True, b""
+    finally:
+        os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    text = buf.decode(errors="replace").replace("\r\n", "\n").replace("\r", "")
+    return os.waitstatus_to_exitcode(status), text
+
+
+def root_run(argv, timeout=60, ask=True):
+    """Run argv as root: as it is when this already runs as root, else through doas (or sudo): first without a
+    password, then - when ask is True - with the one typed in this window. Returns (status, output), status 'ok',
+    'failed' (the command ran and failed), 'password' (a password is needed, or the one typed was wrong), 'denied'
+    (doas does not allow it) or 'missing' (neither doas nor sudo)."""
+    if DRY:
+        shown = ["***" if i and argv[i - 1] == "wpakey" else a for i, a in enumerate(argv)]
+        print("+ doas", " ".join(shlex.quote(a) for a in shown))
+        return "ok", ""
+    try:
+        if os.geteuid() == 0:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+            return ("ok" if r.returncode == 0 else "failed"), r.stdout + r.stderr
+        tool = "doas" if shutil.which("doas") else ("sudo" if shutil.which("sudo") else "")
+        if not tool:
+            return "missing", "neither doas nor sudo is installed"
+        r = subprocess.run([tool, "-n"] + list(argv), capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return "failed", str(e)
+    out = r.stdout + r.stderr
+    if r.returncode == 0:
+        return "ok", out
+    verdict = _root_verdict(tool, out)
+    if verdict != "password" or not ask or not ROOT["password"]:
+        return verdict, out
+    if tool == "doas":
+        code, out = _doas_tty(argv, ROOT["password"], timeout)
+    else:
+        try:
+            r = subprocess.run(["sudo", "-S", "-p", ""] + list(argv), input=ROOT["password"] + "\n",
+                               capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return "failed", str(e)
+        code, out = r.returncode, r.stdout + r.stderr
+    if code == 0:
+        return "ok", out
+    verdict = _root_verdict(tool, out)
+    if verdict == "password":
+        ROOT["password"] = None              # (it was wrong: ask again)
+    return verdict, out
+
+
+def obsd_word(token):
+    """A network name as ifconfig prints it (plain, "with spaces", or 0x and its bytes in hex) -> its bytes."""
+    if len(token) >= 2 and token[0] == token[-1] == '"':
+        return token[1:-1].encode()
+    if re.fullmatch(r"0x(?:[0-9A-Fa-f]{2}){1,32}", token):
+        return bytes.fromhex(token[2:])
+    return token.encode()
+
+
+def obsd_show(name):
+    """A network name (bytes) to show: UTF-8 where it is, control characters as '?'."""
+    return re.sub(r"[\x00-\x1f\x7f]", "?", name.decode("utf-8", "replace"))
+
+
+def obsd_iface():
+    """The (first) Wi-Fi adapter: an interface in ifconfig's "wlan" group."""
+    for blk in re.split(r"\n(?=\S)", query(["ifconfig", "-a"])):
+        m = re.match(r"([A-Za-z0-9_.]+):\s+flags=", blk)
+        if m and re.search(r"^\s+groups:.*\bwlan\b|^\s+media:\s+IEEE802\.11", blk, re.M):
+            return m.group(1)
+    return ""
+
+
+def obsd_status(iface):
+    """{'up', 'active', 'ssid' (bytes, None when not on a network), 'signal', 'ip', 'fail'} from 'ifconfig IF'."""
+    t = query(["ifconfig", iface])
+    fl = re.search(r"flags=[0-9a-fA-F]+<([^>]*)>", t)
+    st = re.search(r"^\s+status:\s*(.+?)\s*$", t, re.M)
+    s = {"up": bool(fl and "UP" in fl.group(1).split(",")), "active": bool(st and st.group(1) == "active"),
+         "ssid": None, "signal": None, "ip": "", "fail": []}
+    line = re.search(r"^\s+ieee80211:\s+(?:join|nwid)\s+(.*)$", t, re.M)
+    if line:
+        m = re.match(r"(.*) chan \d+ bssid [0-9A-Fa-f:]{17}( (-?\d+)(%|dBm))?", line.group(1))
+        if m and s["active"]:
+            s["ssid"] = obsd_word(m.group(1))
+            if m.group(3):
+                s["signal"] = int(m.group(3)) if m.group(4) == "%" else max(0, min(100, 2 * (int(m.group(3)) + 100)))
+        s["fail"] = re.findall(r"!\w+", line.group(1).split(" chan ")[-1])
+    ip = re.search(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)", t, re.M)
+    s["ip"] = ip.group(1) if ip else ""
+    return s
+
+
+def obsd_security(flags):
+    """The security of a network from its flags in 'ifconfig scan' (privacy,short_slottime,wpa2,...)."""
+    f = set(re.split(r"[ ,]+", flags))
+    if "privacy" not in f:
+        return "Open"
+    if f & {"802.1x", "sha256-802.1x"}:
+        return "WPA2 802.1X"
+    if "wpa3" in f:
+        return "WPA2/WPA3" if "wpa2" in f else "WPA3"
+    return "WPA2" if "wpa2" in f else ("WPA" if "wpa1" in f else ("WEP" if "wep" in f else "WPA2"))
+
+
+def obsd_scan(iface, fresh=False):
+    """What the adapter found: [{'name' (bytes), 'signal', 'security'}], strongest first; None when it is off.
+    fresh: let root start a new look while connected (only where that needs no password)."""
+    out = ""
+    if fresh:
+        st, out = root_run(["ifconfig", iface, "scan"], timeout=20, ask=False)
+        out = out if st == "ok" else ""
+    out = out or query(["ifconfig", iface, "scan"])
+    if re.search(r"cannot scan, interface is down", out):
+        return None
+    found = []
+    for m in re.finditer(r"^\s+nwid (.*) chan \d+ bssid [0-9A-Fa-f:]{17} (-?\d+)(%|dBm) ?(.*)$", out, re.M):
+        name = obsd_word(m.group(1))
+        if not name.strip(b"\x00"):
+            continue                                   # (a hidden network: no name to show)
+        sig = int(m.group(2)) if m.group(3) == "%" else max(0, min(100, 2 * (int(m.group(2)) + 100)))
+        found.append({"name": name, "signal": sig, "security": obsd_security(m.group(4))})
+    return found
+
+
+def obsd_joinlist(iface):
+    """The networks on the adapter's join list (joined this boot, or from /etc/hostname.IF): {name: security}."""
+    saved = {}
+    for line in query(["ifconfig", iface, "joinlist"]).splitlines():
+        m = re.match(r"^\t {6}(.*?)\s*(?:\s(nwkey|wpaprotos)\b.*)?$", line)
+        if m and m.group(1):
+            saved[obsd_word(m.group(1))] = {"nwkey": "WEP", "wpaprotos": "WPA2"}.get(m.group(2), "Open")
+    return saved
+
+
+def hn_words(line):
+    """The words netstart(8) makes of a line of hostname.if(5): its 'read' (no -r) drops each backslash before a
+    character, the line is split at blanks and joined again with single spaces, and eval'd (quote removal)."""
+    s = re.sub(r"\\(.)", r"\1", line.rstrip("\n"))
+    s = " ".join(s.rstrip("\\").split())
+    try:
+        return shlex.split(s)
+    except ValueError:
+        return s.split()
+
+
+def hn_word(text):
+    """text as one word of a hostname.if line that netstart reads back exactly (see hn_words): in single quotes,
+    backslashes doubled, a single quote as '"'"'. None when it cannot be: blanks in a row become one there."""
+    if not text or re.search(r"\s\s|[\t\r\n]", text):
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_.,:@%+=/-]+", text):
+        return text
+    return "'" + text.replace("\\", "\\\\").replace("'", "'\"'\"'") + "'"
+
+
+def hn_name(name):
+    """A network name (bytes) for a hostname.if line: as it is when it is plain, else in hex (0x...)."""
+    if re.fullmatch(rb"[A-Za-z0-9_.-]{1,32}", name) and not name.startswith((b"0x", b"-")):
+        return name.decode()
+    return "0x" + name.hex()
+
+
+def hn_path(iface):
+    return os.path.join(OBSD_ETC, "hostname." + iface)
+
+
+def hn_read(iface, as_root=False):
+    """The text of /etc/hostname.IF ('' if there is none) or None when it cannot be read. It is root's, readable by
+    the wheel group; with as_root it is read through doas when that is needed."""
+    try:
+        with open(hn_path(iface), errors="replace") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        if not as_root:
+            return None
+    st, out = root_run(["cat", hn_path(iface)], timeout=20)
+    return out if st == "ok" else None
+
+
+def hn_saved(text):
+    """The networks in a hostname.if text: {name (bytes): its wpakey (None if it has none)}."""
+    nets = {}
+    for line in (text or "").splitlines():
+        w = hn_words(line)
+        if len(w) >= 2 and w[0] in ("join", "nwid"):
+            key = w[w.index("wpakey") + 1] if "wpakey" in w[:-1] else None
+            nets[obsd_word(w[1]) if w[1].startswith("0x") else w[1].encode()] = key
+    return nets
+
+
+def hn_with(text, name, line):
+    """The hostname.if text with the network's join (and nwid) lines replaced by `line` (None: removed). A new one goes
+    after the last join line; a file without an IPv4 line gets 'inet autoconf' (the address from the network)."""
+    keep, at, last = [], None, -1
+    for l in (text or "").splitlines():
+        w = hn_words(l)
+        if len(w) >= 2 and w[0] in ("join", "nwid") and \
+                (obsd_word(w[1]) if w[1].startswith("0x") else w[1].encode()) == name:
+            at = len(keep) if at is None else at
+            continue
+        if w and w[0] == "join":
+            last = len(keep)
+        keep.append(l)
+    if line is not None:
+        keep.insert(at if at is not None else last + 1, line)
+        if not any(re.match(r"\s*(inet\s|dhcp\b)", l) for l in keep):
+            keep.append("inet autoconf")
+    return "\n".join(keep) + "\n" if keep else ""
+
+
+def hn_write(iface, text):
+    """Write /etc/hostname.IF (root's, mode 640, as OpenBSD wants it). Returns (status, output)."""
+    import tempfile
+    if DRY:
+        print("+ write %s:\n%s" % (hn_path(iface), re.sub(r"(wpakey )\S+", r"\1***", text)), end="")
+        return "ok", ""
+    fd, tmp = tempfile.mkstemp(prefix="i3dots-wifi-")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        return root_run(["install", "-m", "640", "-o", "root", "-g", "wheel", tmp, hn_path(iface)], timeout=30)
+    finally:
+        os.unlink(tmp)
+
+
+def obsd_state():
+    iface = obsd_iface()
+    return {"installed": True, "available": bool(iface), "iface": iface,
+            "enabled": bool(iface) and obsd_status(iface)["up"]}
+
+
+def obsd_networks(iface, fresh=False):
+    """Like nm_networks, from 'ifconfig scan' and the join list; saved networks out of reach are listed too (so
+    they can be forgotten), without a signal."""
+    s = obsd_status(iface)
+    saved = dict(obsd_joinlist(iface))
+    for name in hn_saved(hn_read(iface)):
+        saved.setdefault(name, "")
+    nets = {}
+    for n in obsd_scan(iface, fresh) or []:
+        old = nets.get(n["name"])
+        if not old or n["signal"] > old["signal"]:
+            nets[n["name"]] = n
+    if s["ssid"] and s["ssid"] not in nets:
+        nets[s["ssid"]] = {"name": s["ssid"], "signal": s["signal"], "security": saved.get(s["ssid"]) or "WPA2"}
+    for name, sec in saved.items():
+        nets.setdefault(name, {"name": name, "signal": None, "security": sec or "WPA2"})
+    rows = [{"key": n["name"].hex(), "ssid": obsd_show(n["name"]), "signal": n["signal"], "security": n["security"],
+             "active": bool(s["active"] and s["ssid"] == n["name"]), "saved": n["name"] in saved}
+            for n in nets.values()]
+    return sorted(rows, key=lambda n: (not n["active"], n["signal"] is None, -(n["signal"] or 0), n["ssid"].lower()))
+
+
+def obsd_saved_key(iface, key):
+    """The Wi-Fi password saved in /etc/hostname.IF for a network (None: not there, or not readable)."""
+    return hn_saved(hn_read(iface)).get(bytes.fromhex(key))
+
+
+def obsd_connect(iface, key, password=None, hidden=False):
+    """Join a network now and save it for after a restart. Returns (status, message)."""
+    name = bytes.fromhex(key)
+    show = obsd_show(name)
+    if password and re.fullmatch(r"[0-9A-Fa-f]{64}", password):
+        password = "0x" + password                     # (a 64 hex digit key rather than a passphrase)
+    wpa = ["wpakey", password] if password else []
+    s = obsd_status(iface)
+    steps = [] if s["up"] else [["ifconfig", iface, "up"]]
+    steps.append(["ifconfig", iface, "join", "0x" + key] + wpa)
+    if hidden or s["ssid"] != name:                    # (join only adds it to the list: nwid makes it the one, now)
+        steps.append(["ifconfig", iface, "nwid", "0x" + key] + wpa)
+    steps.append(["ifconfig", iface, "inet", "autoconf"])
+    for argv in steps:
+        st, out = root_run(argv)
+        if st != "ok":
+            return st, nm_last(out, "ifconfig failed")
+    if DRY:
+        return "ok", "Connected to %s." % show
+    end, s = time.monotonic() + 30, {}
+    while time.monotonic() < end:
+        time.sleep(1)
+        s = obsd_status(iface)
+        if s["active"] and s["ssid"] == name and s["ip"]:
+            break
+    if not (s.get("active") and s.get("ssid") == name):
+        why = [OBSD_FAIL[f] for f in s.get("fail", []) if f in OBSD_FAIL]
+        return "failed", "Could not connect to %s%s. OpenBSD keeps trying while it is in reach." % (
+            show, (": " + why[0]) if why else " - check the password")
+    note, word = "", None
+    if password and password.startswith("0x") and len(password) == 66:
+        word = password                                # (a hex key is written as it is)
+    elif password:
+        word = hn_word(password)
+        if word is None:                               # (blanks in a row: saved as the key they make; WPA2 only)
+            import hashlib
+            word = "0x" + hashlib.pbkdf2_hmac("sha1", password.encode(), name, 4096, 32).hex()
+    text = hn_read(iface, as_root=True)
+    if text is None and ROOT["password"] is None and root_run(["cat", hn_path(iface)], ask=False)[0] == "password":
+        return "password", "doas: Authentication required"     # (ask, then it all runs again: nothing doubles)
+    if text is None:
+        note = " It is not saved for after a restart: /etc/hostname.%s could not be read." % iface
+    else:
+        line = "join " + hn_name(name) + (" wpakey " + word if password else "")
+        st, out = hn_write(iface, hn_with(text, name, line))
+        if st == "password":
+            return st, out
+        if st != "ok":
+            note = " It is not saved for after a restart (%s)." % nm_last(out, "could not write /etc/hostname.%s" % iface)
+    if not s.get("ip"):
+        return "ok", "Joined %s; still waiting for an address from it.%s" % (show, note)
+    return "ok", "Connected to %s.%s" % (show, note)
+
+
+def obsd_forget(iface, key):
+    """Take a network off the join list and out of /etc/hostname.IF. Returns (status, message)."""
+    name = bytes.fromhex(key)
+    s = obsd_status(iface)
+    st, out = root_run(["ifconfig", iface, "-join", "0x" + key])
+    if st != "ok":
+        return st, nm_last(out, "ifconfig failed")
+    if s["active"] and s["ssid"] == name:
+        root_run(["ifconfig", iface, "-nwid"])         # (back to joining the other saved networks by itself)
+    text = hn_read(iface, as_root=True)
+    if text is None and ROOT["password"] is None and root_run(["cat", hn_path(iface)], ask=False)[0] == "password":
+        return "password", "doas: Authentication required"
+    if text and name in hn_saved(text):
+        st, out = hn_write(iface, hn_with(text, name, None))
+        if st != "ok":
+            return st, (out if st == "password" else nm_last(out, "could not write /etc/hostname.%s" % iface))
+    return "ok", "Forgot %s." % obsd_show(name)
+
+
+def obsd_power(iface, on):
+    st, out = root_run(["ifconfig", iface, "up" if on else "down"])
+    return st, nm_last(out, "ifconfig failed")
+
+
+# what the Wi-Fi page uses: NetworkManager where it runs, else OpenBSD's ifconfig. Results are (status, message)
+def wifi_state():
+    return obsd_state() if WIFI_BACKEND == "ifconfig" else nm_state()
+
+
+def wifi_networks(state, rescan=False):
+    if WIFI_BACKEND == "ifconfig":
+        return obsd_networks(state["iface"], rescan)
+    return [dict(n, key=n["ssid"]) for n in nm_networks(rescan)]
+
+
+def wifi_power(state, on):
+    if WIFI_BACKEND == "ifconfig":
+        return obsd_power(state["iface"], on)
+    ok, out = nm_power(on)
+    return ("ok" if ok else "failed"), out
+
+
+def wifi_connect(state, key, password=None, hidden=False, saved=False):
+    if WIFI_BACKEND == "ifconfig":
+        return obsd_connect(state["iface"], key, password, hidden)
+    ok, out = nm_connect(key, password, hidden, saved)
+    return ("ok", "Connected to %s." % key) if ok else ("failed", "Could not connect to %s: %s" % (key, out))
+
+
+def wifi_forget(state, key):
+    if WIFI_BACKEND == "ifconfig":
+        return obsd_forget(state["iface"], key)
+    ok, out = nm_forget(key)
+    return ("ok", "Forgot %s." % key) if ok else ("failed", "Could not forget %s: %s" % (key, out))
+
+
 # ------------------------------------------------------------------ network: adapters, IP settings, VPN, proxy
 UUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z")
 IFACE_RE = re.compile(r"[A-Za-z0-9_.@-]{1,32}\Z")
@@ -4222,8 +4679,8 @@ def launch_gui(confirm=True, tab=None):
     mp.pack_start(dim("Put three fingers on the touchpad and swipe to change workspace: 1 -> 2 -> 3 and back, the "
                       "same as SUPER+1/2/3 (an empty workspace is opened too; it stops at 1 and 10). Changes when you "
                       "press Apply."), False, False, 0)
-    if gest_state == "missing":
-        mp.pack_start(dim(TOUCHEGG_HINT), False, False, 0)
+    if gest_state in TOUCHEGG_HINTS:
+        mp.pack_start(dim(TOUCHEGG_HINTS[gest_state]), False, False, 0)
 
     # cursor theme section (same tab)
     sep = Gtk.Separator()
@@ -5808,7 +6265,8 @@ def launch_gui(confirm=True, tab=None):
         wf_power.set_active(bool(state.get("enabled")))
         wf_busy["ui"] = False
         wf_busy["iface"] = state.get("iface", "")
-        wf_busy["nets"] = {n["ssid"]: n for n in nets}
+        wf_busy["state"] = state
+        wf_busy["nets"] = {n["key"]: n for n in nets}
         wf_msg.set_text("")
         wf_store.clear()
         cur = ""
@@ -5816,7 +6274,10 @@ def launch_gui(confirm=True, tab=None):
             status = "Connected" if n["active"] else ("Saved" if n["saved"] else "")
             if n["active"]:
                 cur = n["ssid"]
-            wf_store.append([n["ssid"], "%d%%" % n["signal"], n["security"], status, n["ssid"]])
+            if n["signal"] is None and not n["active"]:
+                status = "Saved (not in reach)"
+            wf_store.append([n["ssid"], "" if n["signal"] is None else "%d%%" % n["signal"], n["security"], status,
+                             n["key"]])
         wf_now.set_text(("Connected to %s." % cur) if cur else "Not connected.")
         if not state.get("installed"):
             wf_msg.set_text(NM_HINT)
@@ -5829,8 +6290,8 @@ def launch_gui(confirm=True, tab=None):
 
     def wf_reload(note=None, rescan=False):
         def work():
-            st = nm_state()
-            return (st, nm_networks(rescan) if st.get("available") and st.get("enabled") else [])
+            st = wifi_state()
+            return (st, wifi_networks(st, rescan) if st.get("available") and st.get("enabled") else [])
 
         def done(res):
             wf_fill(*res)
@@ -5875,40 +6336,109 @@ def launch_gui(confirm=True, tab=None):
         d.destroy()
         return res
 
+    def ask_root():
+        """The password for doas (OpenBSD: changing Wi-Fi needs root). Kept in this window's memory only."""
+        wrong = ROOT.get("wrong")
+        d = Gtk.Dialog(title="Password", transient_for=win, modal=True)
+        d.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        d.add_button("OK", Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+        d.set_default_response(Gtk.ResponseType.OK)
+        box = d.get_content_area()
+        box.set_spacing(10)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(box, "set_margin_" + side)(16)
+        lb = Gtk.Label(label=("Wrong password - try again.\n" if wrong else "") +
+                       "Changing Wi-Fi needs root. Type your password (the one you log in with) for doas.\n"
+                       "It is kept only while this window is open.", xalign=0)
+        lb.set_line_wrap(True)
+        lb.set_max_width_chars(52)                      # (else the dialog keeps the height of a narrow label)
+        box.pack_start(lb, False, False, 0)
+        pw = Gtk.Entry()
+        pw.set_visibility(False)
+        pw.set_activates_default(True)
+        pw.set_placeholder_text("Your password")
+        box.pack_start(pw, False, False, 0)
+        d.show_all()
+        ans = d.run()
+        got = pw.get_text() if ans == Gtk.ResponseType.OK else ""
+        d.destroy()
+        return got or None
+
+    def wf_root_done(res, again, done):
+        """After a step that needed root: a password to ask for (then the step again), doas saying no, or done."""
+        st, text = res
+        if st == "password":
+            ROOT["wrong"] = "Authentication failed" in text
+            pw = ask_root()
+            if pw:
+                ROOT["password"] = pw
+                again()
+            else:
+                wf_reload("Nothing was changed (no password).")
+            return
+        if st == "denied":
+            wf_reload(DOAS_DENIED)
+        elif st == "missing":
+            wf_reload("Changing Wi-Fi needs root, and neither doas nor sudo is installed.")
+        else:
+            done(res)
+
     def on_wf_power(sw, _p):
         if wf_busy["ui"] or wf_busy["n"] > 0:
             return
         want = sw.get_active()
-        wf_background(lambda: nm_power(want),
-                      lambda res: wf_reload(None if res[0] else "Could not change Wi-Fi power: " + res[1].strip()[-120:]),
-                      "Turning Wi-Fi %s..." % ("on" if want else "off"))
+
+        def go():
+            wf_background(lambda: wifi_power(wf_busy.get("state") or wifi_state(), want),
+                          lambda res: wf_root_done(res, go, lambda r: wf_reload(
+                              None if r[0] == "ok" else "Could not change Wi-Fi power: " + r[1].strip()[-120:])),
+                          "Turning Wi-Fi %s..." % ("on" if want else "off"))
+        go()
     wf_power.connect("notify::active", on_wf_power)
 
-    def wf_join(ssid, password=None, hidden=False):
-        n = wf_busy["nets"].get(ssid)
+    def wf_join(key, password=None, hidden=False, show=None):
+        n = wf_busy["nets"].get(key)
         saved = bool(n and n["saved"])
-        wf_background(lambda: nm_connect(ssid, password, hidden, saved),
-                      lambda res: wf_reload(("Connected to %s." % ssid) if res[0] else "Could not connect to %s: %s" % (ssid, res[1])),
-                      "Connecting to %s..." % ssid)
+        show = show or (n["ssid"] if n else key)
+
+        def go():
+            wf_background(lambda: wifi_connect(wf_busy.get("state") or wifi_state(), key, password, hidden, saved),
+                          lambda res: wf_root_done(res, go, lambda r: wf_reload(r[1])),
+                          "Connecting to %s..." % show)
+        go()
 
     def on_wf_connect(*_):
-        ssid = wf_selected()
-        if not ssid:
+        key = wf_selected()
+        if not key:
             wf_msg.set_text("Pick a network first.")
             return
-        n = wf_busy["nets"].get(ssid, {})
-        if n.get("security", "").find("802.1X") >= 0 and not n.get("saved"):
-            wf_msg.set_text("This network uses a username and password login (802.1X). Use the full network editor.")
+        n = wf_busy["nets"].get(key, {})
+        ssid = n.get("ssid", key)
+        if n.get("security", "").find("802.1X") >= 0 and (WIFI_BACKEND == "ifconfig" or not n.get("saved")):
+            wf_msg.set_text("This network uses a username and password login (802.1X)." +
+                            (" OpenBSD joins those with wpa_supplicant, not from here." if WIFI_BACKEND == "ifconfig"
+                             else " Use the full network editor."))
             return
-        if n.get("security") == "Open" or n.get("saved"):
-            wf_join(ssid)
+        if WIFI_BACKEND == "ifconfig":
+            if n.get("security") == "WEP":
+                wf_msg.set_text("%s uses WEP, which is not safe; join it by hand (ifconfig nwkey) if you must." % ssid)
+                return
+            if n.get("security") == "Open":
+                wf_join(key, hidden=n.get("signal") is None)
+                return
+            known = obsd_saved_key(wf_busy["iface"], key) if n.get("saved") else None
+            if known:
+                wf_join(key, known, hidden=n.get("signal") is None)
+                return
+        elif n.get("security") == "Open" or n.get("saved"):
+            wf_join(key)
             return
         got = ask_text("Join %s" % ssid, False, ssid)
         if got:
             if not nm_valid_password(got[1]):
                 wf_msg.set_text("The password must be 8 to 63 characters.")
                 return
-            wf_join(ssid, got[1])
+            wf_join(key, got[1], hidden=WIFI_BACKEND == "ifconfig" and n.get("signal") is None)
     wf_connect.connect("clicked", on_wf_connect)
 
     def on_wf_disconnect(*_):
@@ -5919,11 +6449,12 @@ def launch_gui(confirm=True, tab=None):
     wf_disconnect.connect("clicked", on_wf_disconnect)
 
     def on_wf_forget(*_):
-        ssid = wf_selected()
-        n = wf_busy["nets"].get(ssid or "", {})
-        if not ssid:
+        key = wf_selected()
+        n = wf_busy["nets"].get(key or "", {})
+        if not key:
             wf_msg.set_text("Pick a network first.")
             return
+        ssid = n.get("ssid", key)
         if not n.get("saved"):
             wf_msg.set_text("%s is not saved, so there is nothing to forget." % ssid)
             return
@@ -5935,9 +6466,13 @@ def launch_gui(confirm=True, tab=None):
         ans = d.run()
         d.destroy()
         if ans == Gtk.ResponseType.YES:
-            wf_background(lambda: nm_forget(ssid),
-                          lambda res: wf_reload("Forgot %s." % ssid if res[0] else "Could not forget %s: %s" % (ssid, res[1])),
-                          "Removing...")
+            def go():
+                wf_background(lambda: wifi_forget(wf_busy.get("state") or wifi_state(), key),
+                              lambda res: wf_root_done(res, go, lambda r: wf_reload(
+                                  r[1] if r[0] == "ok" or WIFI_BACKEND != "ifconfig"
+                                  else "Could not forget %s: %s" % (ssid, r[1]))),
+                              "Removing...")
+            go()
     wf_forget.connect("clicked", on_wf_forget)
     wf_rescan.connect("clicked", lambda *_: wf_reload(rescan=True))
 
@@ -5952,7 +6487,7 @@ def launch_gui(confirm=True, tab=None):
         if pw and not nm_valid_password(pw):
             wf_msg.set_text("The password must be 8 to 63 characters.")
             return
-        wf_join(name, pw or None, hidden=True)
+        wf_join(name.encode().hex() if WIFI_BACKEND == "ifconfig" else name, pw or None, hidden=True, show=name)
     wf_hidden.connect("clicked", on_wf_hidden)
 
     def on_wf_editor(*_):
@@ -5979,14 +6514,26 @@ def launch_gui(confirm=True, tab=None):
         wp.pack_start(w_, False, False, 0)
         wp.reorder_child(w_, wp.get_children().index(tray_row))
     if not nm_ok:
-        # no NetworkManager: only what works here - the hint (wf_msg) and the
-        # adapter's details; the switch, the list and its buttons, and the tray icon switch are NetworkManager's
+        # no NetworkManager. OpenBSD: its own Wi-Fi (ifconfig) runs the switch, the list and Connect / Forget / Scan;
+        # Disconnect (there: the same as Wi-Fi off), the network editor and the tray icon are NetworkManager's.
+        # Elsewhere only what works: the hint (wf_msg) and the adapter's details
         kids_ = wp.get_children()
         at_ = kids_.index(tray_row)
         tray_hint = kids_[at_ + 1] if at_ + 1 < len(kids_) else None
-        for w_ in (wf_power.get_parent(), wf_now, wn_title, wf_scroll, wf_btns, wf_btns2, tray_row, tray_hint):
+        gone = (tray_row, tray_hint) if WIFI_BACKEND == "ifconfig" else \
+            (wf_power.get_parent(), wf_now, wn_title, wf_scroll, wf_btns, wf_btns2, tray_row, tray_hint)
+        for w_ in gone:
             if w_ is not None and w_.get_parent() is wp:
                 wp.remove(w_)
+        if WIFI_BACKEND == "ifconfig":
+            wf_btns.remove(wf_disconnect)
+            wf_btns2.remove(wf_editor)
+            wf_rescan.set_label("Refresh")
+            ob_hint = dim("OpenBSD: joining, forgetting and switching Wi-Fi ask for your password (doas). Networks "
+                          "you join are saved in /etc/hostname.%s, so they are joined again after a restart."
+                          % (obsd_iface() or "<adapter>"))
+            wp.pack_start(ob_hint, False, False, 0)
+            wp.reorder_child(ob_hint, wp.get_children().index(wf_msg))
 
     ep = net_part()
     net_stack.add_titled(ep, "ethernet", "Ethernet")

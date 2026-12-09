@@ -486,9 +486,36 @@ programs_step() {
   fi
 }
 
+# The service the installer added for Touchégg's daemon (FreeBSD: its package has none) goes when Touchégg goes:
+# stopped, its "touchegg_enable" taken out of /etc/rc.conf and the script deleted - only what the installer did itself.
+gesture_service_step() {
+  [ -f "$manifest" ] || return 0
+  local rcd="" en=0 kind value
+  while read -r kind value; do
+    case "$kind" in
+      rcd)   [ "$value" = /usr/local/etc/rc.d/touchegg ] && rcd="$value" ;;
+      sysrc) [ "$value" = touchegg_enable ] && en=1 ;;
+    esac
+  done <"$manifest"
+  [ -n "$rcd" ] || [ "$en" -eq 1 ] || return 0
+  if installed touchegg && [ "$dry" -eq 0 ]; then
+    kept+=("the Touchégg gesture service (Touchégg is still installed)"); return 0
+  fi
+  local root="${I3DOTS_TEST_ROOT:-}"
+  [ -n "$rcd" ] && [ -e "$root$rcd" ] && run $SUDO service touchegg onestop >/dev/null 2>&1
+  if [ "$en" -eq 1 ]; then
+    run $SUDO sysrc -x touchegg_enable >/dev/null 2>&1 && gone "touchegg_enable (/etc/rc.conf)"
+  fi
+  # (only the script the installer wrote: it says so in its first lines)
+  if [ -n "$rcd" ] && [ -f "$root$rcd" ] && grep -q 'added by the i3wm-dots installer' "$root$rcd" 2>/dev/null; then
+    run $SUDO rm -f "$root$rcd" && gone "$rcd"
+  fi
+}
+
 if [ "$mode" != config ]; then
   if [ "$mode" = all ] || [ "$dry" -eq 1 ] || ask "Also remove i3 itself and the programs the installer added? (the list comes first)" n; then
     programs_step
+    gesture_service_step
   fi
 fi
 

@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Touchpad gestures: three fingers left / right go to the next / previous workspace (Workspace.py).
-# Touchégg reads the touchpad in a system service; this script runs its
-# client in your session, which does the actions in ~/.config/touchegg/touchegg.conf (written by the settings
-# window: Settings > Mouse & touchpad > Touchpad gestures).
+# Touchégg reads the touchpad in a system service (FreeBSD / GhostBSD: /usr/local/etc/rc.d/touchegg, added by the
+# installer); this script runs its client in your session, which does the actions in ~/.config/touchegg/touchegg.conf
+# (written by the settings window: Settings > Mouse & touchpad > Touchpad gestures).
 #   Gestures.sh           start the client if gestures are on and it is not running yet (i3 runs this at start)
 #   Gestures.sh restart   restart it (the settings window does this after a change)
 #   Gestures.sh stop      stop it
-# (Touchégg is made for Linux only: elsewhere there is nothing to do)
+# (no Touchégg - OpenBSD and NetBSD have none: nothing to do)
 command -v touchegg >/dev/null 2>&1 || exit 0
 # shellcheck disable=SC1091
 . "${XDG_CONFIG_HOME:-$HOME/.config}/i3/scripts/compat.sh"   # flock, setsid, sed_inplace, pick_random everywhere

@@ -42,7 +42,7 @@ DEFAULT_MODE = "dwindle"
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "i3")
 SETTINGS = os.environ.get("I3DOTS_SETTINGS") or os.path.join(CONFIG_DIR, "settings.json")
 RECONNECT_FOR = 30                       # seconds to wait for i3 to come back (in-place restart) before exiting
-RING_WIDTH = 3                           # the border width the i3 config gives every window
+RING_WIDTH = 3                           # the border width the i3 config gives every window (if it cannot be read)
 RING_RECHECK = (0.4, 1.2, 3.0, 6.0)      # seconds after a window opens to look again (apps drop it a bit later)
 RING_POLL = 1.0                          # seconds between looks at every window (an app can drop it at any time)
 WORKSPACE_EVENT = 0                      # i3 IPC event: a workspace was made / focused / renamed ...
@@ -154,13 +154,27 @@ def find_focused(node, parent=None):
     return None
 
 
+def ring_width(cmd):
+    """The ring's width as the i3 config gives it (`for_window [all] border pixel 3`, else `default_border pixel N`).
+    On a high-DPI screen i3 makes every border wider by itself (twice as wide at 192 dpi) and its tree reports that
+    wider width - so the tree's number must never be handed back to "border pixel": i3 widens it again, and the ring
+    grew each time an app dropped it (6 -> 12 -> 24 px at 192 dpi)."""
+    cfg = cmd.request(GET_CONFIG)
+    text = cfg.get("config", "") if isinstance(cfg, dict) else ""
+    for pattern in (r"^[ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+pixel[ \t]+(\d+)[ \t]*$",
+                    r"^[ \t]*default_border[ \t]+pixel[ \t]+(\d+)[ \t]*$"):
+        found = re.findall(pattern, text, re.M)
+        if found and 1 <= int(found[-1]) <= 20:
+            return int(found[-1])
+    return RING_WIDTH
+
+
 def keep_ring(cmd, con):
-    """Put the border back on a window that asked i3 for none (see the top of this file)."""
+    """Put the border back on a window that asked i3 for none (see the top of this file), as wide as the config
+    says - i3 makes it wider on a high-DPI screen itself."""
     if not isinstance(con, dict) or not con.get("window") or con.get("border") != "none":
         return
-    width = con.get("current_border_width")
-    width = width if isinstance(width, int) and 1 <= width <= 20 else RING_WIDTH
-    cmd.request(RUN_COMMAND, "[con_id=%d] border pixel %d" % (con["id"], width))
+    cmd.request(RUN_COMMAND, "[con_id=%d] border pixel %d" % (con["id"], ring_width(cmd)))
 
 
 def workspace_names(cmd):

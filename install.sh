@@ -174,10 +174,11 @@ fi
 # =============================================================================
 packages_for() {
   case "$FAMILY" in
-    # No brightnessctl / pamixer / BlueZ / NetworkManager / touchegg (Linux only): Platform.sh uses the system's own
-    # mixer, backlight and battery tools instead. Names checked against each ports tree.
+    # No brightnessctl / pamixer / BlueZ / NetworkManager (Linux only): Platform.sh uses the system's own mixer,
+    # backlight and battery tools instead. Touchégg (touchpad gestures) only on FreeBSD / GhostBSD: it needs libinput,
+    # which OpenBSD and NetBSD do not have (see enable_gestures). Names checked against each ports tree.
     # (The Python GTK bindings follow the python3 that gets installed: see python_gtk)
-    freebsd) echo "i3 xorg polybar picom dunst rofi feh maim xdotool xclip xss-lock i3lock ImageMagick7 playerctl redshift
+    freebsd) echo "i3 xorg polybar picom dunst rofi feh maim xdotool xclip xss-lock i3lock ImageMagick7 playerctl redshift touchegg
                    numlockx jq curl arandr git mpv xdg-utils lxappearance fastfetch python3 gtk3 libnotify libqalculate
                    noto-emoji freedesktop-sound-theme adwaita-icon-theme xsettingsd thunar polkit-gnome dbus xbacklight
                    networkmgr swappy clipmenu|copyq nerd-fonts-fantasquesansmono xinput xrandr xprop xset xrdb xsetroot
@@ -754,6 +755,65 @@ install_packages() {
 
   # notifications, the settings window's helpers ... need D-Bus, whose system service is not always on
   enable_dbus
+  enable_gestures
+}
+
+# Touchpad gestures (three fingers: next / previous workspace). Touchégg has two parts: a daemon that reads the
+# touchpad as root, and a client in your session (Gestures.sh starts it) that runs the actions. FreeBSD's package has
+# no service for the daemon, so the client finds nothing ("Could not connect"): the installer adds one and turns it on.
+# The uninstaller takes both away again with Touchégg. (The touchpad has to be one libinput handles, as X does on
+# FreeBSD 14 and GhostBSD: two-finger scrolling works.)
+TOUCHEGG_RC=/usr/local/etc/rc.d/touchegg
+TOUCHEGG_RC_SCRIPT='#!/bin/sh
+# Touchégg gesture daemon (touchpad gestures): added by the i3wm-dots installer, because the FreeBSD package has no
+# service for it. The i3wm-dots uninstaller removes it again together with Touchégg.
+
+# PROVIDE: touchegg
+# REQUIRE: DAEMON devd
+# KEYWORD: nojail shutdown
+
+. /etc/rc.subr
+
+name="touchegg"
+rcvar="touchegg_enable"
+desc="Touchégg touchpad gesture daemon"
+
+load_rc_config $name
+: ${touchegg_enable:="NO"}
+
+pidfile="/var/run/${name}.pid"
+command="/usr/sbin/daemon"
+command_args="-c -f -r -P ${pidfile} /usr/local/bin/touchegg --daemon"
+start_precmd="touchegg_prestart"
+
+touchegg_prestart()
+{
+	# the clients (one per desktop session) reach the daemon through this socket: one left over stops it starting
+	rm -f "/tmp/touchegg#0"
+	# every user'"'"'s client may connect to it (on Linux its socket is open to every user as well)
+	umask 0
+}
+
+run_rc_command "$1"'
+enable_gestures() {
+  [ "$FAMILY" = freebsd ] || return 0
+  command -v touchegg >/dev/null 2>&1 || [ "$dry" -eq 1 ] || return 0
+  local rc="${I3DOTS_TEST_ROOT:-}$TOUCHEGG_RC" conf="${I3DOTS_TEST_ROOT:-}/etc/rc.conf"
+  if [ ! -e "$rc" ]; then
+    say "touchpad gestures: adding a service for Touchégg's daemon ($TOUCHEGG_RC)"
+    if printf '%s\n' "$TOUCHEGG_RC_SCRIPT" | run $SUDO tee "$rc" >/dev/null && run $SUDO chmod 555 "$rc"; then
+      record rcd "$TOUCHEGG_RC"
+    else
+      warn "could not add the Touchégg service - touchpad gestures stay off"; return 0
+    fi
+  fi
+  if ! grep -qE '^touchegg_enable="?(YES|yes)"?' "$conf" 2>/dev/null; then
+    say "touchpad gestures: turning on Touchégg's service (sysrc touchegg_enable=YES)"
+    if run $SUDO sysrc touchegg_enable=YES >/dev/null; then record sysrc touchegg_enable
+    else warn "could not turn on the Touchégg service - run: sudo sysrc touchegg_enable=YES"; fi
+  fi
+  run $SUDO service touchegg status >/dev/null 2>&1 || run $SUDO service touchegg start >/dev/null 2>&1 \
+    || warn "the Touchégg service did not start - run: sudo service touchegg start"
 }
 
 # D-Bus: started at boot from now on, and now (programs find their session bus through it - see
@@ -1136,6 +1196,8 @@ Done.  $how
 
 $SYSNAME notes: volume, brightness and battery use the system's own tools (mixer / sndioctl / mixerctl, backlight /
 xbacklight, acpi / apm / envstat). Power off and suspend from the power menu need permission: join the operator
-group (FreeBSD, NetBSD) or add a doas rule, e.g.  permit nopass :wheel cmd shutdown . The Sound, Bluetooth and Wi-Fi
-tabs of the settings window and the touchpad swipes use Linux-only tools; the bar's items and the keys work without.
+group (FreeBSD, NetBSD) or add a doas rule, e.g.  permit nopass :wheel cmd shutdown . The Sound and Bluetooth tabs
+of the settings window use Linux-only tools, and so does its Wi-Fi tab except on OpenBSD, where it joins networks
+itself (it asks for your password, for doas); the bar's items and the keys work without. Touchpad swipes
+(three fingers: next / previous workspace) work on FreeBSD and GhostBSD, through Touchégg; OpenBSD and NetBSD lack it.
 MSG
