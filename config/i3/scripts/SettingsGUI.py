@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """i3wm-dots settings window: network (Wi-Fi, Ethernet, IP and DNS, VPN, proxy), Bluetooth, sound, displays
-(resolution, refresh rate, orientation, scale, layout), appearance (window/terminal opacity, gaps, tiling, bar),
+(resolution, refresh rate, orientation, scale, layout), appearance (window/terminal/Settings window opacity, gaps, tiling, bar),
 accent colour, wallpaper (and a slideshow), terminal themes, mouse (touchpad gestures, cursor) and keybindings.
 
   SettingsGUI.py            open the settings window
@@ -149,7 +149,7 @@ def sanitize_settings(data):
 
     def opacity(c):
         out = {}
-        for k in ("active", "inactive", "terminal"):
+        for k in ("active", "inactive", "terminal", "settings"):
             v = _num(c.get(k), -1e9, 1e9)
             if v is not None and 20 <= v <= 100:      # out of range = damaged: use the default, not the extreme
                 out[k] = v
@@ -842,7 +842,7 @@ def apply_cursor(settings):
 
 # ------------------------------------------------------------------ window opacity (picom)
 PICOM_CONF = os.path.join((os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")), "picom", "picom.conf")
-OPACITY_DEFAULT = {"active": 100, "inactive": 95, "terminal": 95}
+OPACITY_DEFAULT = {"active": 100, "inactive": 95, "terminal": 95, "settings": 100}
 GHOSTTY_CONF = os.path.join((os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")), "ghostty", "config")
 KITTY_CONF = os.path.join((os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")), "kitty", "kitty.conf")
 
@@ -4452,6 +4452,27 @@ def css_for(accent=ACCENT_DEFAULT):
     return CSS_TEMPLATE.replace("@A@", c["A"]).replace("@S@", c["S"]).replace("@G@", ghost).encode()
 
 
+def see_through_css(pct):
+    """This window see-through (Appearance > Settings window, 20-100 %): its own black at that opacity, the boxes
+    inside it clear (each solid layer would add up: two 70 % layers look 91 %), the cards, lists and fields as faint
+    tints of it. Only the background: the text stays solid. Only the main window (class see-through): its dialogs
+    stay solid. Rows and buttons keep their hover / selected colours (:not() leaves those states alone)."""
+    if pct >= 100:
+        return b""
+    w = "window.see-through "
+    clear = ["notebook", "notebook > stack", "scrolledwindow", "viewport", "stack", "list", ".sidebar scrolledwindow",
+             ".sidebar viewport", ".sidebar list", ".listcard scrolledwindow", ".listcard viewport",
+             "list row:not(:selected):not(:hover)", "treeview.view:not(:selected):not(:hover)",
+             "treeview header button:not(:hover)", "combobox button *"]
+    tint = {".sidebar": 0.035, ".card": 0.05, ".listcard": 0.05, ".segmented": 0.05, ".canvas": 0.04,
+            "entry": 0.07, "combobox button": 0.07, "button.pmode:not(:checked)": 0.04, "button.wall": 0.04,
+            ".mon-off": 0.06}
+    css = ["window.see-through { background-color: rgba(0, 0, 0, %.2f); }" % (max(20, min(100, pct)) / 100.0),
+           ", ".join(w + c for c in clear) + " { background-color: transparent; }"]
+    css += ["%s%s { background-color: rgba(255, 255, 255, %.3f); }" % (w, c, a) for c, a in tint.items()]
+    return "\n".join(css).encode()
+
+
 def launch_gui(confirm=True, tab=None):
     import gi
     gi.require_version("Gtk", "3.0")
@@ -4484,6 +4505,22 @@ def launch_gui(confirm=True, tab=None):
         Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
     win = Gtk.Window(title="Settings")
+    # see-through (Appearance > Settings window): a window with an alpha channel, when a compositor (picom) runs to
+    # show what is behind it; without one it stays solid
+    see = {"ok": False, "prov": Gtk.CssProvider()}
+    try:
+        scr_ = win.get_screen()
+        if scr_.is_composited() and scr_.get_rgba_visual() is not None:
+            win.set_visual(scr_.get_rgba_visual())
+            see["ok"] = True
+    except Exception:  # noqa: BLE001
+        pass
+    win.get_style_context().add_class("see-through")
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), see["prov"], Gtk.STYLE_PROVIDER_PRIORITY_USER)
+
+    def set_see_through(pct):
+        see["prov"].load_from_data(see_through_css(pct if see["ok"] else 100))
+    set_see_through(int(((settings.get("opacity") or {}).get("settings", OPACITY_DEFAULT["settings"]))))
     # fit the screen the pointer is on: on a small or scaled screen (e.g. a 1440x900 laptop) the buttons must
     # stay visible
     try:
@@ -5175,10 +5212,16 @@ def launch_gui(confirm=True, tab=None):
     ap.pack_start(row("Unfocused windows", op_inactive), False, False, 0)
     op_terminal = pct_scale(op.get("terminal", OPACITY_DEFAULT["terminal"]))
     ap.pack_start(row("Terminal background", op_terminal), False, False, 0)
+    op_settings = pct_scale(op.get("settings", OPACITY_DEFAULT["settings"]))
+    op_settings.connect("value-changed", lambda sc: set_see_through(int(sc.get_value())))
+    ap.pack_start(row("Settings window", op_settings), False, False, 0)
     ap.pack_start(dim("100% is fully solid; lower is more see-through. Set the unfocused value lower than the "
-                      "focused one to make the window you are using stand out. The terminal slider only changes the "
-                      "background of Ghostty and kitty (the text stays sharp); it adds to the window values above. "
-                      "Needs the compositor (picom) to be running. Video players and fullscreen windows stay solid."),
+                      "focused one to make the window you are using stand out. The terminal and Settings window "
+                      "sliders only change the background of Ghostty and kitty, or of this window (the text stays "
+                      "sharp; this window shows it as you drag); they add to the window values above. "
+                      "Needs the compositor (picom) to be running. Video players and fullscreen windows stay solid."
+                      + ("" if see["ok"] else " (picom is not running now, so this window stays solid: open it again "
+                         "once it runs.)")),
                   False, False, 0)
 
     # gaps section (same tab)
@@ -7570,7 +7613,7 @@ def launch_gui(confirm=True, tab=None):
             settings["cursor"] = {"theme": cur_combo.get_active_id(), "size": int(cur_size.get_active_id())}
             safe("cursor", apply_cursor, settings)
         settings["opacity"] = {"active": int(op_active.get_value()), "inactive": int(op_inactive.get_value()),
-                               "terminal": int(op_terminal.get_value())}
+                               "terminal": int(op_terminal.get_value()), "settings": int(op_settings.get_value())}
         safe("opacity", apply_opacity, settings, restart=True)
         picked = {k: f() for k, f in theme_pick.items() if f()}
         if picked:
