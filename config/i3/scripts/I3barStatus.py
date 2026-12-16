@@ -3,7 +3,9 @@
 (polybar/launch.sh then turns i3bar on). The same items as polybar's, in the same order and with the same clicks:
 Wi-Fi, volume, brightness, stay awake, night light, battery, CPU, memory, GPU, the date and the power button.
 The values come from Platform.sh (and the scripts polybar runs).
-Speaks i3bar's protocol on standard output and reads the clicks from standard input."""
+Speaks i3bar's protocol on standard output and reads the clicks from standard input.
+--classic (Settings > Appearance > Style: Classic i3): plain text in i3bar's own colours, the way i3status shows it -
+Wi-Fi, volume, battery, CPU, memory and the date, with the same clicks."""
 import json
 import os
 import re
@@ -35,6 +37,9 @@ CLICKS = {("pulseaudio", 1): ["Volume.sh", "--toggle"], ("pulseaudio", 3): ["Set
           ("playerctl", 1): ["@playerctl", "play-pause"], ("playerctl", 3): ["@playerctl", "next"],
           ("powermenu", 1): ["Powermenu.sh"]}
 TAGS = re.compile(r"%\{[^}]*\}")
+CLASSIC_ITEMS = ["network", "pulseaudio", "battery", "cpu", "memory", "date"]
+CLASSIC_LABEL = {"pulseaudio": "VOL", "battery": "BAT", "cpu": "CPU", "memory": "RAM"}
+ICONS = re.compile("[\ue000-\uf8ff\U000f0000-\U0010ffff]")      # (the icon font's symbols: not in a plain font)
 
 
 def items():
@@ -123,6 +128,22 @@ def blocks(wanted, colours):
     return out
 
 
+def classic_blocks():
+    """--classic: i3status-like plain text, in i3bar's own colours, with i3bar's separators."""
+    t = texts([m for m in CLASSIC_ITEMS if m != "date"])
+    out = []
+    for m in CLASSIC_ITEMS:
+        if m == "date":
+            text = time.strftime("%Y-%m-%d " + clock_format())
+        else:
+            text = " ".join(ICONS.sub("", t.get(m, "")).split())
+            if text and m in CLASSIC_LABEL:
+                text = "%s: %s" % (CLASSIC_LABEL[m], text)
+        if text:
+            out.append({"name": m, "full_text": text, "markup": "none"})
+    return out
+
+
 def click(event):
     cmd = CLICKS.get((event.get("name"), event.get("button")))
     if not cmd:
@@ -136,13 +157,14 @@ def click(event):
 
 
 def main():
+    classic = "--classic" in sys.argv[1:]
     out = sys.stdout
     first, buf = True, ""
     wanted, colours, last_conf = items(), accent(), time.monotonic()
     while True:
         if time.monotonic() - last_conf > 30:          # (a changed choice of items or colour shows within 30 s)
             wanted, colours, last_conf = items(), accent(), time.monotonic()
-        line = json.dumps(blocks(wanted, colours)) + "\n"
+        line = json.dumps(classic_blocks() if classic else blocks(wanted, colours)) + "\n"
         # (the header goes out together with the first items: i3bar's first frame already shows them)
         out.write(json.dumps({"version": 1, "click_events": True}) + "\n[\n" + line if first else "," + line)
         out.flush()

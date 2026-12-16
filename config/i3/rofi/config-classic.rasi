@@ -1,0 +1,79 @@
+/* Settings > Appearance > Style: Classic i3. SUPER+D (and the window lists) as a bar across the top of the screen,
+ * the way i3 starts apps out of the box (dmenu): type to narrow the list, Enter starts it, Esc closes it.
+ * The Monochrome style uses config.rasi (and the theme picked with SUPER+CTRL+R) instead. */
+configuration {
+    show-icons:          false;
+    drun-display-format: "{name}";
+}
+@import "~/.config/i3/rofi/00-terminal.rasi"
+* {
+    font:                        "monospace 10";
+    background:                  #222222;
+    foreground:                  #bbbbbb;
+    background-color:            #222222;
+    text-color:                  #bbbbbb;
+    border-color:                #222222;
+    normal-background:           #222222;
+    normal-foreground:           #bbbbbb;
+    alternate-normal-background: #222222;
+    alternate-normal-foreground: #bbbbbb;
+    selected-normal-background:  #005577;
+    selected-normal-foreground:  #eeeeee;
+    active-background:           #222222;
+    active-foreground:           #bbbbbb;
+    alternate-active-background: #222222;
+    alternate-active-foreground: #bbbbbb;
+    selected-active-background:  #005577;
+    selected-active-foreground:  #eeeeee;
+    urgent-background:           #222222;
+    urgent-foreground:           #bbbbbb;
+    alternate-urgent-background: #222222;
+    alternate-urgent-foreground: #bbbbbb;
+    selected-urgent-background:  #005577;
+    selected-urgent-foreground:  #eeeeee;
+    separatorcolor:              #222222;
+    spacing:                     0;
+}
+window {
+    location: north;
+    anchor:   north;
+    width:    100%;
+    padding:  0;
+    border:   0;
+    children: [ horibox ];
+}
+horibox {
+    orientation: horizontal;
+    children:    [ entry, listview ];
+}
+entry {
+    expand:            false;
+    width:             14em;
+    padding:           2px 6px;
+    placeholder:       "";
+    cursor:            text;
+}
+listview {
+    layout:       horizontal;
+    lines:        100;
+    spacing:      0;
+    scrollbar:    false;
+    fixed-height: false;
+    border:       0;
+}
+element {
+    padding:  2px 8px;
+    children: [ element-text ];
+}
+element normal.normal, element alternate.normal, element normal.active, element alternate.active {
+    background-color: #222222;
+    text-color:       #bbbbbb;
+}
+element selected.normal, element selected.active {
+    background-color: #005577;
+    text-color:       #eeeeee;
+}
+element-text {
+    background-color: inherit;
+    text-color:       inherit;
+}

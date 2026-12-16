@@ -8,8 +8,8 @@
 #
 # The choice is in ~/.local/state/i3wm-dots/wallcycle.conf (written by the Settings window):
 #   enabled=1   folder=/path/to/pictures   interval=SECONDS (0 = at every login)   order=random | name
-# The time of the last change is remembered, so "every day" also counts the time you were logged out; picking a
-# wallpaper yourself (SUPER+W, or in the Settings window) starts the wait again.
+# The time of the last change is remembered, so "every day" also counts the time you were logged out. Picking a
+# wallpaper yourself (SUPER+W, CTRL+ALT+W, or in the Settings window) turns the slideshow off, so that one stays.
 # shellcheck disable=SC1091
 . "${XDG_CONFIG_HOME:-$HOME/.config}/i3/scripts/compat.sh"   # flock, setsid, sed_inplace, pick_random
 scripts="${XDG_CONFIG_HOME:-$HOME/.config}/i3/scripts"
@@ -75,7 +75,7 @@ next() {
   local n
   n="$(pick_next)" || { notify-send -u low "Wallpaper" "No pictures in $folder" 2>/dev/null; return 1; }
   [ -n "$n" ] || return 1
-  "$scripts/Wallpaper.sh" --set "$n"          # (it also writes the time into $last)
+  "$scripts/Wallpaper.sh" --cycle "$n"        # (it also writes the time into $last; --cycle: the slideshow stays on)
 }
 
 stop() {

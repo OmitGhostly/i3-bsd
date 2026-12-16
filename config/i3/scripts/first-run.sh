@@ -9,6 +9,6 @@ mkdir -p "$state" "$HOME/Pictures/Screenshots"
 [ -e "$flag" ] && exit 0
 if [ -e "$old_flag" ] || [ -s "$state/wallpaper" ]; then touch "$flag"; exit 0; fi   # (an older install / a picked one)
 sleep 2
-first="${WALL_DIR:-$HOME/Pictures/wallpapers}/night-streetlights.jpg"
-if [ -f "$first" ]; then "$cfg/i3/scripts/Wallpaper.sh" --set "$first"; else "$cfg/i3/scripts/Wallpaper.sh" --random; fi
+# (--restore with nothing picked yet: the street-lights photo, else any - without touching the wallpaper slideshow)
+"$cfg/i3/scripts/Wallpaper.sh" --restore
 touch "$flag"

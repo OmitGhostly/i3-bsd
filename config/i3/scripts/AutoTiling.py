@@ -154,29 +154,30 @@ def find_focused(node, parent=None):
     return None
 
 
-_ring = {"at": -1e9, "width": RING_WIDTH}
+_ring = {"at": -1e9, "ring": ("pixel", RING_WIDTH)}
 
 
 def ring_width(cmd):
-    """The ring's width as the i3 config gives it (`for_window [all] border pixel 3`, else `default_border pixel N`;
-    Settings > Appearance > Window outline writes both, 0 = no ring). Read again at most every few seconds.
+    """The ring as the i3 config gives it: (kind, width) from `for_window [all] border pixel 3`, else from
+    `default_border pixel N` (Settings > Appearance > Window outline writes both, 0 = no ring; the Classic i3 style
+    has "normal": a title bar on top). Read again at most every few seconds.
     On a high-DPI screen i3 makes every border wider by itself (twice as wide at 192 dpi) and its tree reports that
     wider width - so the tree's number must never be handed back to "border pixel": i3 widens it again, and the ring
     grew each time an app dropped it (6 -> 12 -> 24 px at 192 dpi)."""
     now = time.monotonic()
     if now - _ring["at"] < 5:
-        return _ring["width"]
+        return _ring["ring"]
     cfg = cmd.request(GET_CONFIG)
     text = cfg.get("config", "") if isinstance(cfg, dict) else ""
-    width = RING_WIDTH
-    for pattern in (r"^[ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+pixel[ \t]+(\d+)[ \t]*$",
-                    r"^[ \t]*default_border[ \t]+pixel[ \t]+(\d+)[ \t]*$"):
+    ring = ("pixel", RING_WIDTH)
+    for pattern in (r"^[ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+(pixel|normal)[ \t]+(\d+)[ \t]*$",
+                    r"^[ \t]*default_border[ \t]+(pixel|normal)[ \t]+(\d+)[ \t]*$"):
         found = re.findall(pattern, text, re.M)
-        if found and 0 <= int(found[-1]) <= 100:
-            width = int(found[-1])
+        if found and 0 <= int(found[-1][1]) <= 100:
+            ring = (found[-1][0], int(found[-1][1]))
             break
-    _ring.update(at=now, width=width)
-    return width
+    _ring.update(at=now, ring=ring)
+    return ring
 
 
 def keep_ring(cmd, con):
@@ -184,9 +185,9 @@ def keep_ring(cmd, con):
     says - i3 makes it wider on a high-DPI screen itself. With no ring at all (0), a window without one is right."""
     if not isinstance(con, dict) or not con.get("window") or con.get("border") != "none":
         return
-    width = ring_width(cmd)
-    if width > 0:
-        cmd.request(RUN_COMMAND, "[con_id=%d] border pixel %d" % (con["id"], width))
+    kind, width = ring_width(cmd)
+    if width > 0 or kind == "normal":
+        cmd.request(RUN_COMMAND, "[con_id=%d] border %s %d" % (con["id"], kind, width))
 
 
 def workspace_names(cmd):

@@ -79,7 +79,8 @@ bar_recheck_restart() {
   i3-msg -q restart >/dev/null 2>&1
   return 0
 }
-if ! command -v polybar >/dev/null 2>&1; then
+# (Settings > Appearance > Style: Classic i3 has i3's own bar too, where polybar is installed: BAR_KIND=i3bar)
+if [ "${BAR_KIND:-polybar}" = i3bar ] || ! command -v polybar >/dev/null 2>&1; then
   want=$(python3 "${XDG_CONFIG_HOME:-$HOME/.config}/i3/scripts/SettingsGUI.py" --i3bar-conf 2>/dev/null)
   # shellcheck disable=SC2016
   case "$want" in

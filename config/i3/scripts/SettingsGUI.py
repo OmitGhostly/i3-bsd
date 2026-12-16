@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """i3wm-dots settings window: network (Wi-Fi, Ethernet, IP and DNS, VPN, proxy), Bluetooth, sound, displays
-(resolution, refresh rate, orientation, scale, layout), appearance (window/terminal/Settings window opacity, gaps, tiling, bar),
+(resolution, refresh rate, orientation, scale, layout), appearance (style: Monochrome or Classic i3, window/terminal/Settings window opacity, gaps, outline, tiling, bar),
 accent colour, wallpaper (and a slideshow), terminal themes, mouse (touchpad gestures, cursor) and keybindings.
 
   SettingsGUI.py            open the settings window
@@ -92,7 +92,7 @@ def load_settings():
     if not isinstance(data, dict):
         data = {}
     # a hand-edited or damaged file must never crash the login-time apply: wrong types are dropped
-    for key in ("mouse", "monitors", "opacity", "gaps", "border", "bar", "cursor", "apps", "keybinds", "themes", "colors",
+    for key in ("mouse", "monitors", "opacity", "gaps", "border", "style", "bar", "cursor", "apps", "keybinds", "themes", "colors",
                 "tiling", "sound", "terminal_font", "gestures", "network", "proxy"):
         if key in data and not isinstance(data[key], dict):
             del data[key]
@@ -171,6 +171,22 @@ def sanitize_settings(data):
     def border(c):
         v = _num(c.get("width"), 0, BORDER_MAX)
         return {"width": v} if v is not None else {}
+
+    def style(c):
+        out = {}
+        if c.get("name") in dict(STYLES):
+            out["name"] = c["name"]
+        if isinstance(c.get("saved"), dict):        # each style's own opacity, gaps and outline
+            out["saved"] = {}
+            for nm, snap in c["saved"].items():
+                if nm in dict(STYLES) and isinstance(snap, dict):
+                    sub = sanitize_settings({k: snap[k] for k in STYLE_KEYS if isinstance(snap.get(k), dict)})
+                    out["saved"][nm] = {k: v for k, v in sub.items() if k in STYLE_KEYS and v}
+        if isinstance(c.get("lines"), dict):        # Monochrome's own lines, kept while Classic replaces them
+            pats = {k: pat for k, _f, pat, _m, _c in STYLE_LINES}
+            out["lines"] = {k: v for k, v in c["lines"].items()
+                            if k in pats and isinstance(v, str) and len(v) < 200 and re.fullmatch(pats[k], v)}
+        return out
 
     def bar(c):
         out = {}
@@ -262,7 +278,7 @@ def sanitize_settings(data):
         return {"dark": c["dark"]} if isinstance(c.get("dark"), bool) else {}
 
     for key, fn in (("mouse", mouse), ("monitors", monitors), ("opacity", opacity), ("gaps", gaps), ("bar", bar),
-                    ("gnome_apps", gnome_apps), ("border", border),
+                    ("gnome_apps", gnome_apps), ("border", border), ("style", style),
                     ("cursor", cursor), ("apps", apps), ("keybinds", keybinds), ("themes", themes), ("colors", colors), ("tiling", tiling), ("sound", sound), ("terminal_font", terminal_font),
                     ("gestures", gestures), ("network", network), ("proxy", proxy)):
         clean(key, fn)
@@ -1210,9 +1226,9 @@ def apply_gaps(settings, reload=False):
 # to apps that ask for none (AutoTiling.py reads that rule too, to put it back the same width). 0 = no outline.
 BORDER_MAX = 20                   # the slider: 0 (none) ... 20 px
 BORDER_DEFAULT = 3
-BORDER_LINES = (r"^([ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+pixel[ \t]+)(\d+)(?=[ \t]*$)",
-                r"^([ \t]*default_border[ \t]+pixel[ \t]+)(\d+)(?=[ \t]*$)",
-                r"^([ \t]*default_floating_border[ \t]+pixel[ \t]+)(\d+)(?=[ \t]*$)")
+BORDER_LINES = (r"^([ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+)(pixel|normal)([ \t]+)(\d+)(?=[ \t]*$)",
+                r"^([ \t]*default_border[ \t]+)(pixel|normal)([ \t]+)(\d+)(?=[ \t]*$)",
+                r"^([ \t]*default_floating_border[ \t]+)(pixel|normal)([ \t]+)(\d+)(?=[ \t]*$)")
 
 
 def border_width_now():
@@ -1225,13 +1241,14 @@ def border_width_now():
     for pat in BORDER_LINES[:2]:
         m = re.search(pat, text, re.M)
         if m:
-            return min(BORDER_MAX, int(m.group(2)))
+            return min(BORDER_MAX, int(m.group(4)))
     return BORDER_DEFAULT
 
 
 def apply_border(settings):
     """Settings > Appearance > Window outline: write the width into the i3 config and reload it (for new windows),
-    then give it to the windows open now - all of them, then each app rule of the config again (mpv / vlc: none)."""
+    then give it to the windows open now - all of them, then each app rule of the config again (mpv / vlc: none).
+    Style Classic i3 puts a title bar on top of it (border normal), like i3 out of the box."""
     cfg = settings.get("border") or {}
     if "width" not in cfg or not os.path.exists(I3_CONFIG):
         return
@@ -1239,14 +1256,15 @@ def apply_border(settings):
         width = min(BORDER_MAX, max(0, int(cfg["width"])))
     except (TypeError, ValueError):
         return
+    kind = "normal" if style_name(settings) == "classic" else "pixel"
     with open(I3_CONFIG) as f:
         text = orig = f.read()
     for pat in BORDER_LINES:
-        text = re.sub(pat, lambda m: m.group(1) + str(width), text, flags=re.M)
+        text = re.sub(pat, lambda m: m.group(1) + kind + m.group(3) + str(width), text, flags=re.M)
     if text == orig:
         return
     if DRY:
-        print("write %s: window outline %d px" % (I3_CONFIG, width))
+        print("write %s: window outline %d px (%s)" % (I3_CONFIG, width, kind))
         return
     with open(I3_CONFIG + ".i3tmp", "w") as f:
         f.write(text)
@@ -1254,7 +1272,7 @@ def apply_border(settings):
     rules = re.findall(r"^[ \t]*for_window[ \t]+(\[[^\]\n]*\])[ \t]+border[ \t]+(pixel[ \t]+\d+|none|normal(?:[ \t]+\d+)?)"
                        r"[ \t]*$", text, re.M)
     run(["i3-msg", "reload"])                  # (new windows: i3 reads the width again; open windows keep theirs)
-    run(["i3-msg", "; ".join(["[all] border pixel %d" % width] +
+    run(["i3-msg", "; ".join(["[all] border %s %d" % (kind, width)] +
                              ["%s border %s" % (crit, how) for crit, how in rules if crit.replace(" ", "") != "[all]"])])
 
 
@@ -1283,6 +1301,105 @@ def apply_corners(settings, restart=False):
             and restart and not DRY and not FILES_ONLY \
             and subprocess.run(["pgrep", "-x", "picom"], capture_output=True).returncode == 0:
         restart_picom()
+
+
+# ------------------------------------------------------------------ style (Appearance > Style)
+# Monochrome is this desktop's own look. Classic i3 is i3 as it comes: title bars in i3's blue and grey, its own bar
+# at the bottom (i3bar, plain text), SUPER+D as a dmenu bar across the top, no gaps, square corners, nothing
+# see-through, no shadows, blur, fading or dimming. Each style keeps its own opacity, gaps, corners and outline
+# (settings "style" > "saved"), so switching back gives you yours again. STYLE_LINES are the lines Classic changes:
+# (name, file, the line's pattern, Monochrome's line as shipped, Classic's line). The Monochrome line that was there is
+# kept when Classic replaces it, and put back when you switch back.
+STYLES = [("monochrome", "Monochrome"), ("classic", "Classic i3")]
+STYLE_KEYS = ("opacity", "gaps", "border")
+STYLE_DEFAULTS = {
+    "monochrome": {"opacity": dict(OPACITY_DEFAULT), "gaps": dict(GAPS_DEFAULT, corners=CORNERS_DEFAULT),
+                   "border": {"width": BORDER_DEFAULT}},
+    "classic": {"opacity": {"active": 100, "inactive": 100, "terminal": 100, "settings": 100},
+                "gaps": {"inner": 0, "outer": 0, "smart": False, "corners": 0}, "border": {"width": 2}}}
+_CLIENT = r"(?:[ \t]+[$#][A-Za-z0-9_]+){1,5}[ \t]*"
+STYLE_LINES = [
+    ("font", I3_CONFIG, r"^font[ \t]+[^\n]{1,120}$", "font pango:FantasqueSansM Nerd Font Mono 10",
+     "font pango:monospace 8"),
+    ("rofi", I3_CONFIG, r"^set[ \t]+\$rofi_cfg[ \t]+[~/A-Za-z0-9_.-]+[ \t]*$",
+     "set $rofi_cfg ~/.config/i3/rofi/config.rasi", "set $rofi_cfg ~/.config/i3/rofi/config-classic.rasi"),
+    ("client.focused", I3_CONFIG, r"^client\.focused" + _CLIENT + "$",
+     "client.focused          $accent $accent    $black  $accent   $accent",
+     "client.focused          #4c7899 #285577 #ffffff #2e9ef4 #285577"),
+    ("client.focused_inactive", I3_CONFIG, r"^client\.focused_inactive" + _CLIENT + "$",
+     "client.focused_inactive $line   $dark      $grey   $line     $line",
+     "client.focused_inactive #333333 #5f676a #ffffff #484e50 #5f676a"),
+    ("client.unfocused", I3_CONFIG, r"^client\.unfocused" + _CLIENT + "$",
+     "client.unfocused        $line   $black     $grey   $line     $line",
+     "client.unfocused        #333333 #222222 #888888 #292d2e #222222"),
+    ("client.urgent", I3_CONFIG, r"^client\.urgent" + _CLIENT + "$",
+     "client.urgent           $grey   $grey      $black  $grey     $grey",
+     "client.urgent           #2f343a #900000 #ffffff #900000 #900000"),
+    ("client.placeholder", I3_CONFIG, r"^client\.placeholder" + _CLIENT + "$",
+     "client.placeholder      $black  $black     $grey   $black    $black",
+     "client.placeholder      #000000 #0c0c0c #ffffff #000000 #0c0c0c"),
+    ("client.background", I3_CONFIG, r"^client\.background" + _CLIENT + "$",
+     "client.background       $black", "client.background       #ffffff"),
+    ("shadow", PICOM_CONF, r"^shadow[ \t]*=[ \t]*(?:true|false)[ \t]*;[ \t]*$", "shadow = true;", "shadow = false;"),
+    ("blur-method", PICOM_CONF, r'^blur-method[ \t]*=[ \t]*"[a-z_]+"[ \t]*;[ \t]*$', 'blur-method = "dual_kawase";',
+     'blur-method = "none";'),
+    ("fading", PICOM_CONF, r"^fading[ \t]*=[ \t]*(?:true|false)[ \t]*;[ \t]*$", "fading = true;", "fading = false;"),
+    ("inactive-dim", PICOM_CONF, r"^inactive-dim[ \t]*=[ \t]*[0-9.]+[ \t]*;[ \t]*$", "inactive-dim = 0.1;",
+     "inactive-dim = 0;")]
+
+
+def style_name(settings):
+    """The style chosen in Appearance > Style (Monochrome unless Classic i3 was picked)."""
+    name = (settings.get("style") or {}).get("name")
+    return name if name in dict(STYLES) else "monochrome"
+
+
+def apply_style(settings):
+    """Put the chosen style's lines into the i3 and picom configs (STYLE_LINES): Classic's lines, keeping the ones
+    they replace in settings["style"]["lines"]; Monochrome's lines back (those kept, else the shipped ones). A line
+    someone changed by hand to something else is left alone. Then i3 reloads and picom restarts; the bar (i3bar for
+    Classic) is started again by apply_bar / polybar/launch.sh. Returns True when a file changed."""
+    classic = style_name(settings) == "classic"
+    kept = (settings.setdefault("style", {})).setdefault("lines", {})
+    texts, changed = {}, []
+    for key, path, pat, mono, cl in STYLE_LINES:
+        if path not in texts:
+            try:
+                with open(path) as f:
+                    texts[path] = f.read()
+            except OSError:
+                texts[path] = None
+        text = texts[path]
+        m = re.search(pat, text, re.M) if text is not None else None
+        if not m:
+            continue
+        line = m.group(0)
+        if classic:
+            want = cl
+            if line != cl:
+                kept[key] = line
+        elif line == cl:
+            back = kept.get(key)
+            want = back if isinstance(back, str) and back != cl and re.fullmatch(pat, back) else mono
+        else:
+            continue                                    # (already Monochrome's, or your own)
+        if line != want:
+            texts[path] = text[:m.start()] + want + text[m.end():]
+            if path not in changed:
+                changed.append(path)
+    for path in changed:
+        if DRY:
+            print("write %s: style %s" % (path, "Classic i3" if classic else "Monochrome"))
+            continue
+        with open(path + ".i3tmp", "w") as f:
+            f.write(texts[path])
+        os.replace(path + ".i3tmp", path)
+    if changed and not DRY and not FILES_ONLY:
+        if PICOM_CONF in changed and subprocess.run(["pgrep", "-x", "picom"], capture_output=True).returncode == 0:
+            restart_picom()
+        if I3_CONFIG in changed:
+            run(["i3-msg", "reload"])
+    return bool(changed)
 
 
 # ------------------------------------------------------------------ colour theme (accent colour for everything)
@@ -2172,7 +2289,9 @@ def bar_env(settings):
            # the workspaces: polybar's module, or (joined-up styles) the strip PolybarWorkspaces.py draws
            "BAR_LEFT_B": ("b-wsj" if choice["style"] in BAR_JOINED else "b-i3") + (" xwindow" if choice["title"] else ""),
            "BAR_RIGHT": " ".join(bar_modules(items)), "BAR_RIGHT_B": " ".join("b-" + m for m in bar_modules(items)),
-           "BAR_MONITORS": " ".join(choice["monitors"]), "BAR_TIME": CLOCK_FORMATS[choice["clock"]]}
+           "BAR_MONITORS": " ".join(choice["monitors"]), "BAR_TIME": CLOCK_FORMATS[choice["clock"]],
+           # (Appearance > Style: Classic i3 has i3's own bar, even where polybar is installed)
+           "BAR_KIND": "i3bar" if style_name(settings) == "classic" else "polybar"}
     return "\n".join("%s=%s" % (k, shlex.quote(str(v))) for k, v in env.items())
 
 
@@ -2181,6 +2300,17 @@ def i3bar_conf(settings):
     size, colours and monitors of the bar you chose; I3barStatus.py fills in the items. polybar/launch.sh writes this
     to i3/bar-fallback.conf (which the i3 config includes) only when there is no polybar."""
     choice = bar_choice(settings)
+    if style_name(settings) == "classic":
+        # Appearance > Style: Classic i3 - i3bar as i3 starts it: at the bottom, i3's font and colours, the workspace
+        # numbers, plain text on the right
+        out = ["# i3's own bar for Settings > Appearance > Style: Classic i3 (written by polybar/launch.sh)",
+               "bar {",
+               "    id i3dots",
+               '    status_command exec "$HOME/.config/i3/scripts/I3barStatus.py" --classic',
+               "    position bottom",
+               "    strip_workspace_name yes"]
+        out += ["    output %s" % m for m in choice["monitors"] if re.match(r"^[A-Za-z0-9_.:-]+$", m)]
+        return "\n".join(out + ["}"])
     c = bar_colors(saved_accent(settings))
     pt = ("%.2f" % (BAR_SIZES[choice["size"]]["text"][0] * 0.75)).rstrip("0").rstrip(".")
     bg = norm_accent(choice["bg_color"]) or "#000000"
@@ -4262,8 +4392,8 @@ def refresh_files(settings):
     global FILES_ONLY
     FILES_ONLY = True
     failed = []
-    for step in (apply_cursor, apply_opacity, apply_themes, apply_terminal_font, apply_colors, apply_gnome_apps, apply_gaps,
-                 apply_border, apply_corners, apply_apps, apply_gestures, apply_bar_blur):
+    for step in (apply_cursor, apply_opacity, apply_themes, apply_terminal_font, apply_colors, apply_gnome_apps, apply_style,
+                 apply_gaps, apply_border, apply_corners, apply_apps, apply_gestures, apply_bar_blur):
         try:
             step(settings)
         except Exception as e:  # noqa: BLE001 - one bad setting must not stop the others
@@ -4280,7 +4410,8 @@ def refresh_files(settings):
 def apply_all(settings):
     """Apply every saved setting. One failing step is reported but never stops the others."""
     for step in (apply_mouse, apply_cursor, apply_monitors, apply_opacity, apply_themes, apply_terminal_font, apply_colors,
-                 apply_gnome_apps, apply_gaps, apply_border, apply_corners, apply_apps, apply_sound, apply_gestures,
+                 apply_gnome_apps, apply_style, apply_gaps, apply_border, apply_corners, apply_apps, apply_sound,
+                 apply_gestures,
                  apply_bar_blur,
                  apply_wallcycle):
         try:
@@ -5248,6 +5379,22 @@ def launch_gui(confirm=True, tab=None):
 
     # ---------------- appearance tab
     ap = page()
+    st_title = Gtk.Label(label="Style", xalign=0)
+    st_title.get_style_context().add_class("title")
+    ap.pack_start(st_title, False, False, 0)
+    style_combo = Gtk.ComboBoxText()
+    for sid, slabel in STYLES:
+        style_combo.append(sid, slabel)
+    style_combo.set_active_id(style_name(settings))
+    style_state = {"cur": style_name(settings),
+                   "saved": json.loads(json.dumps((settings.get("style") or {}).get("saved") or {}))}
+    ap.pack_start(row("Style", style_combo), False, False, 0)
+    ap.pack_start(dim("Monochrome is this desktop's own look. Classic i3 is i3 as it comes: title bars in i3's blue and "
+                      "grey, i3's own bar at the bottom, SUPER+D as a bar across the top, no gaps, square corners and "
+                      "nothing see-through. Each style keeps its own opacity, gaps, corners and outline below, so "
+                      "switching back gives you yours again. The Bar settings are Monochrome's. Press Apply to switch."),
+                  False, False, 0)
+    ap.pack_start(Gtk.Separator(), False, False, 6)
     t = Gtk.Label(label="Window opacity", xalign=0)
     t.get_style_context().add_class("title")
     ap.pack_start(t, False, False, 0)
@@ -5328,6 +5475,34 @@ def launch_gui(confirm=True, tab=None):
         border_sc.set_value(border_width_now())
     border_sc.connect("format-value", lambda _s, v: "%d px" % v)
     ap.pack_start(row("Window outline", border_sc), False, False, 0)
+
+    def style_values():
+        """What the sliders show now: the current style's own opacity, gaps, corners and outline."""
+        return {"opacity": {"active": int(op_active.get_value()), "inactive": int(op_inactive.get_value()),
+                            "terminal": int(op_terminal.get_value()), "settings": int(op_settings.get_value())},
+                "gaps": {"inner": int(gap_inner.get_value()), "outer": int(gap_outer.get_value()),
+                         "smart": gap_smart.get_active(), "corners": int(corner_sc.get_value())},
+                "border": {"width": int(border_sc.get_value())}}
+
+    def on_style(combo):
+        """Another style: keep this one's values, show the other one's (its own from before, else its defaults)."""
+        new = combo.get_active_id() or "monochrome"
+        if new == style_state["cur"]:
+            return
+        style_state["saved"][style_state["cur"]] = style_values()
+        v = {k: dict(STYLE_DEFAULTS[new][k], **((style_state["saved"].get(new) or {}).get(k) or {}))
+             for k in STYLE_KEYS}
+        op_active.set_value(v["opacity"]["active"])
+        op_inactive.set_value(v["opacity"]["inactive"])
+        op_terminal.set_value(v["opacity"]["terminal"])
+        op_settings.set_value(v["opacity"]["settings"])
+        gap_inner.set_value(v["gaps"]["inner"])
+        gap_outer.set_value(v["gaps"]["outer"])
+        gap_smart.set_active(bool(v["gaps"]["smart"]))
+        corner_sc.set_value(v["gaps"]["corners"])
+        border_sc.set_value(v["border"]["width"])
+        style_state["cur"] = new
+    style_combo.connect("changed", on_style)
     ap.pack_start(dim("0 px = windows touch (no gap). Turning \"No gaps for a lone window\" on makes a single window "
                       "fill the screen; changing it reloads i3 (your windows stay open). Rounded corners: 0 is square, "
                       "10 is very round - it needs the compositor (picom) running. Window outline: the frame around "
@@ -7433,13 +7608,18 @@ def launch_gui(confirm=True, tab=None):
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         show_now(path)
         status.set_text("Wallpaper: %s" % os.path.basename(path))
+        if wc_on.get_active():                          # (picked by hand: it stays - Wallpaper.sh turns the slideshow off)
+            wc_on.set_active(False)
+            settings.setdefault("wallpaper", {})["enabled"] = False
+            wc_saved["v"] = wallcycle_choice(settings)
+            status.set_text("Wallpaper: %s - the slideshow is off now, so it stays" % os.path.basename(path))
 
     # the pictures of a folder, as a grid: a click uses one right away
     pick_t = Gtk.Label(label="Pick a wallpaper", xalign=0)
     pick_t.get_style_context().add_class("title")
     wlp.pack_start(pick_t, False, False, 0)
     wlp.pack_start(dim("Click a picture to use it right away - the same as SUPER+W. It stays your wallpaper after a "
-                       "restart (unless the slideshow below is on)."), False, False, 0)
+                       "restart: picking one turns the slideshow below off."), False, False, 0)
     browse = Gtk.FileChooserButton(title="Show the pictures of a folder", action=Gtk.FileChooserAction.SELECT_FOLDER)
     if os.path.isdir(WALL_DIR):
         browse.set_filename(WALL_DIR)
@@ -7682,6 +7862,12 @@ def launch_gui(confirm=True, tab=None):
         if cur_combo.get_active_id():
             settings["cursor"] = {"theme": cur_combo.get_active_id(), "size": int(cur_size.get_active_id())}
             safe("cursor", apply_cursor, settings)
+        old_style = style_name(settings)
+        new_style = style_combo.get_active_id() or "monochrome"
+        st_saved = {k: v for k, v in style_state["saved"].items() if k != new_style}
+        settings["style"] = {"name": new_style, "saved": st_saved,
+                             "lines": (settings.get("style") or {}).get("lines") or {}}
+        safe("style", apply_style, settings)
         settings["opacity"] = {"active": int(op_active.get_value()), "inactive": int(op_inactive.get_value()),
                                "terminal": int(op_terminal.get_value()), "settings": int(op_settings.get_value())}
         safe("opacity", apply_opacity, settings, restart=True)
@@ -7746,8 +7932,8 @@ def launch_gui(confirm=True, tab=None):
         safe("gestures", apply_gestures, settings)
         if wifi_tray_icon(settings) != old_icon:
             safe("Wi-Fi icon", apply_net_applet, settings, restart=True)
-        if bar_choice(settings) != old_choice:
-            safe("bar", apply_bar, settings)       # only restart the bar when its settings actually changed
+        if bar_choice(settings) != old_choice or style_name(settings) != old_style:
+            safe("bar", apply_bar, settings)       # only restart the bar when its settings (or the style) changed
         before = snapshot_monitors()
         new_mon = collect_monitors() if widgets else {}
         settings["monitors"] = new_mon or settings.get("monitors", {})
@@ -7977,6 +8163,14 @@ def main(argv):
         except OSError as e:                            # the bar still starts (with the last style written)
             print("i3 settings: could not write %s: %s" % (POLYBAR_STYLE, e), file=sys.stderr)
         print(bar_env(settings))
+        return 0
+    if "--wallcycle-off" in argv:                      # Wallpaper.sh: a wallpaper picked by hand stays
+        s = load_settings()
+        if isinstance(s.get("wallpaper"), dict) and s["wallpaper"].get("enabled"):
+            s["wallpaper"]["enabled"] = False
+            save_settings(s)
+        s.setdefault("wallpaper", {})["enabled"] = False
+        apply_wallcycle(s)
         return 0
     if "--i3bar-conf" in argv:                         # for polybar/launch.sh where there is no polybar
         print(i3bar_conf(load_settings()))
