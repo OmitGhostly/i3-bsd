@@ -154,27 +154,39 @@ def find_focused(node, parent=None):
     return None
 
 
+_ring = {"at": -1e9, "width": RING_WIDTH}
+
+
 def ring_width(cmd):
-    """The ring's width as the i3 config gives it (`for_window [all] border pixel 3`, else `default_border pixel N`).
+    """The ring's width as the i3 config gives it (`for_window [all] border pixel 3`, else `default_border pixel N`;
+    Settings > Appearance > Window outline writes both, 0 = no ring). Read again at most every few seconds.
     On a high-DPI screen i3 makes every border wider by itself (twice as wide at 192 dpi) and its tree reports that
     wider width - so the tree's number must never be handed back to "border pixel": i3 widens it again, and the ring
     grew each time an app dropped it (6 -> 12 -> 24 px at 192 dpi)."""
+    now = time.monotonic()
+    if now - _ring["at"] < 5:
+        return _ring["width"]
     cfg = cmd.request(GET_CONFIG)
     text = cfg.get("config", "") if isinstance(cfg, dict) else ""
+    width = RING_WIDTH
     for pattern in (r"^[ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+pixel[ \t]+(\d+)[ \t]*$",
                     r"^[ \t]*default_border[ \t]+pixel[ \t]+(\d+)[ \t]*$"):
         found = re.findall(pattern, text, re.M)
-        if found and 1 <= int(found[-1]) <= 20:
-            return int(found[-1])
-    return RING_WIDTH
+        if found and 0 <= int(found[-1]) <= 100:
+            width = int(found[-1])
+            break
+    _ring.update(at=now, width=width)
+    return width
 
 
 def keep_ring(cmd, con):
     """Put the border back on a window that asked i3 for none (see the top of this file), as wide as the config
-    says - i3 makes it wider on a high-DPI screen itself."""
+    says - i3 makes it wider on a high-DPI screen itself. With no ring at all (0), a window without one is right."""
     if not isinstance(con, dict) or not con.get("window") or con.get("border") != "none":
         return
-    cmd.request(RUN_COMMAND, "[con_id=%d] border pixel %d" % (con["id"], ring_width(cmd)))
+    width = ring_width(cmd)
+    if width > 0:
+        cmd.request(RUN_COMMAND, "[con_id=%d] border pixel %d" % (con["id"], width))
 
 
 def workspace_names(cmd):

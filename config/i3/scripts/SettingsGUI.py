@@ -92,8 +92,8 @@ def load_settings():
     if not isinstance(data, dict):
         data = {}
     # a hand-edited or damaged file must never crash the login-time apply: wrong types are dropped
-    for key in ("mouse", "monitors", "opacity", "gaps", "bar", "cursor", "apps", "keybinds", "themes", "colors", "tiling", "sound",
-                "terminal_font", "gestures", "network", "proxy"):
+    for key in ("mouse", "monitors", "opacity", "gaps", "border", "bar", "cursor", "apps", "keybinds", "themes", "colors",
+                "tiling", "sound", "terminal_font", "gestures", "network", "proxy"):
         if key in data and not isinstance(data[key], dict):
             del data[key]
     sanitize_settings(data)
@@ -167,6 +167,10 @@ def sanitize_settings(data):
         if v is not None:
             out["corners"] = v
         return out
+
+    def border(c):
+        v = _num(c.get("width"), 0, BORDER_MAX)
+        return {"width": v} if v is not None else {}
 
     def bar(c):
         out = {}
@@ -258,7 +262,7 @@ def sanitize_settings(data):
         return {"dark": c["dark"]} if isinstance(c.get("dark"), bool) else {}
 
     for key, fn in (("mouse", mouse), ("monitors", monitors), ("opacity", opacity), ("gaps", gaps), ("bar", bar),
-                    ("gnome_apps", gnome_apps),
+                    ("gnome_apps", gnome_apps), ("border", border),
                     ("cursor", cursor), ("apps", apps), ("keybinds", keybinds), ("themes", themes), ("colors", colors), ("tiling", tiling), ("sound", sound), ("terminal_font", terminal_font),
                     ("gestures", gestures), ("network", network), ("proxy", proxy)):
         clean(key, fn)
@@ -1198,6 +1202,60 @@ def apply_gaps(settings, reload=False):
         run(["i3-msg", "reload"])
     else:
         run(["i3-msg", "gaps inner all set %d; gaps outer all set %d" % (inner, outer)])
+
+
+# ------------------------------------------------------------------ window outline (the border around every window)
+# The outline is the i3 border: the focused window's in the accent colour, the others dark. Three lines of the i3
+# config set its width: default_border, default_floating_border and the "for_window [all]" rule that also gives it
+# to apps that ask for none (AutoTiling.py reads that rule too, to put it back the same width). 0 = no outline.
+BORDER_MAX = 20                   # the slider: 0 (none) ... 20 px
+BORDER_DEFAULT = 3
+BORDER_LINES = (r"^([ \t]*for_window[ \t]+\[all\][ \t]+border[ \t]+pixel[ \t]+)(\d+)(?=[ \t]*$)",
+                r"^([ \t]*default_border[ \t]+pixel[ \t]+)(\d+)(?=[ \t]*$)",
+                r"^([ \t]*default_floating_border[ \t]+pixel[ \t]+)(\d+)(?=[ \t]*$)")
+
+
+def border_width_now():
+    """The outline width in the i3 config now (its for_window [all] rule, else default_border), else the default."""
+    try:
+        with open(I3_CONFIG) as f:
+            text = f.read()
+    except OSError:
+        return BORDER_DEFAULT
+    for pat in BORDER_LINES[:2]:
+        m = re.search(pat, text, re.M)
+        if m:
+            return min(BORDER_MAX, int(m.group(2)))
+    return BORDER_DEFAULT
+
+
+def apply_border(settings):
+    """Settings > Appearance > Window outline: write the width into the i3 config and reload it (for new windows),
+    then give it to the windows open now - all of them, then each app rule of the config again (mpv / vlc: none)."""
+    cfg = settings.get("border") or {}
+    if "width" not in cfg or not os.path.exists(I3_CONFIG):
+        return
+    try:
+        width = min(BORDER_MAX, max(0, int(cfg["width"])))
+    except (TypeError, ValueError):
+        return
+    with open(I3_CONFIG) as f:
+        text = orig = f.read()
+    for pat in BORDER_LINES:
+        text = re.sub(pat, lambda m: m.group(1) + str(width), text, flags=re.M)
+    if text == orig:
+        return
+    if DRY:
+        print("write %s: window outline %d px" % (I3_CONFIG, width))
+        return
+    with open(I3_CONFIG + ".i3tmp", "w") as f:
+        f.write(text)
+    os.replace(I3_CONFIG + ".i3tmp", I3_CONFIG)
+    rules = re.findall(r"^[ \t]*for_window[ \t]+(\[[^\]\n]*\])[ \t]+border[ \t]+(pixel[ \t]+\d+|none|normal(?:[ \t]+\d+)?)"
+                       r"[ \t]*$", text, re.M)
+    run(["i3-msg", "reload"])                  # (new windows: i3 reads the width again; open windows keep theirs)
+    run(["i3-msg", "; ".join(["[all] border pixel %d" % width] +
+                             ["%s border %s" % (crit, how) for crit, how in rules if crit.replace(" ", "") != "[all]"])])
 
 
 # ------------------------------------------------------------------ rounded window corners (picom)
@@ -4205,7 +4263,7 @@ def refresh_files(settings):
     FILES_ONLY = True
     failed = []
     for step in (apply_cursor, apply_opacity, apply_themes, apply_terminal_font, apply_colors, apply_gnome_apps, apply_gaps,
-                 apply_corners, apply_apps, apply_gestures, apply_bar_blur):
+                 apply_border, apply_corners, apply_apps, apply_gestures, apply_bar_blur):
         try:
             step(settings)
         except Exception as e:  # noqa: BLE001 - one bad setting must not stop the others
@@ -4222,7 +4280,8 @@ def refresh_files(settings):
 def apply_all(settings):
     """Apply every saved setting. One failing step is reported but never stops the others."""
     for step in (apply_mouse, apply_cursor, apply_monitors, apply_opacity, apply_themes, apply_terminal_font, apply_colors,
-                 apply_gnome_apps, apply_gaps, apply_corners, apply_apps, apply_sound, apply_gestures, apply_bar_blur,
+                 apply_gnome_apps, apply_gaps, apply_border, apply_corners, apply_apps, apply_sound, apply_gestures,
+                 apply_bar_blur,
                  apply_wallcycle):
         try:
             step(settings)
@@ -5260,9 +5319,20 @@ def launch_gui(confirm=True, tab=None):
         corner_sc.set_value(corners_level())
     corner_sc.connect("format-value", lambda _s, v: "%d" % v)
     ap.pack_start(row("Rounded corners", corner_sc), False, False, 0)
+    border_sc = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, BORDER_MAX, 1)
+    border_sc.set_digits(0)
+    border_sc.set_value_pos(Gtk.PositionType.RIGHT)
+    try:
+        border_sc.set_value(int((settings.get("border") or {})["width"]))
+    except (KeyError, TypeError, ValueError):
+        border_sc.set_value(border_width_now())
+    border_sc.connect("format-value", lambda _s, v: "%d px" % v)
+    ap.pack_start(row("Window outline", border_sc), False, False, 0)
     ap.pack_start(dim("0 px = windows touch (no gap). Turning \"No gaps for a lone window\" on makes a single window "
                       "fill the screen; changing it reloads i3 (your windows stay open). Rounded corners: 0 is square, "
-                      "10 is very round - it needs the compositor (picom) running."), False, False, 0)
+                      "10 is very round - it needs the compositor (picom) running. Window outline: the frame around "
+                      "every window (the one you are using in your accent colour); 1 px is a hairline, 20 px is very "
+                      "thick, 0 is none."), False, False, 0)
 
     # window tiling section (same tab)
     ap.pack_start(Gtk.Separator(), False, False, 6)
@@ -7632,6 +7702,8 @@ def launch_gui(confirm=True, tab=None):
         settings["gaps"] = {"inner": int(gap_inner.get_value()), "outer": int(gap_outer.get_value()),
                             "smart": gap_smart.get_active(), "corners": int(corner_sc.get_value())}
         safe("gaps", apply_gaps, settings, reload=True)
+        settings["border"] = {"width": int(border_sc.get_value())}
+        safe("window outline", apply_border, settings)
         safe("rounded corners", apply_corners, settings, restart=True)
         settings["apps"] = dict(app_new)
         safe("apps", apply_apps, settings)
